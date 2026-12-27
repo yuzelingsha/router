@@ -1054,18 +1054,14 @@ impl Router {
         let prepared = if matches!(pool, Some(crate::backend::WorkerPoolKind::Grpc))
             && route == "/v1/chat/completions"
         {
-            let chat: ChatCompletionRequest =
-                match serde_json::to_value(typed_req).and_then(serde_json::from_value) {
-                    Ok(req) => req,
-                    Err(e) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            format!("gRPC chat convert failed: {e}"),
-                        )
-                            .into_response();
-                    }
-                };
-            match self.frontend.prepare(chat).await {
+            let Some(chat_req) = typed_req.as_chat_completion_request() else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "gRPC chat convert failed: request is not a ChatCompletionRequest",
+                )
+                    .into_response();
+            };
+            match self.frontend.prepare(chat_req.clone()).await {
                 Ok(p) => Some(p),
                 Err(e) => {
                     let status =
@@ -1399,23 +1395,9 @@ impl Router {
                     }
                 };
 
-                // Parse the request body
-                let json_val = match serde_json::to_value(typed_req) {
-                    Ok(j) => j,
-                    Err(e) => {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            format!("Convert into serde_json::Value failed: {}", e),
-                        )
-                            .into_response();
-                    }
-                };
-
-                // Use the original json_val without modification
-
                 let request_url = format!("{}{}", worker_url_prefix, route);
                 (
-                    self.client.post(&request_url).json(&json_val),
+                    self.client.post(&request_url).json(typed_req),
                     Some(dp_rank),
                     request_url,
                 )

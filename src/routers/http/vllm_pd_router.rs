@@ -9,7 +9,7 @@ use crate::config::KvConnector;
 use crate::core::{BasicWorker, Worker, WorkerType};
 use crate::metrics::RouterMetrics;
 use crate::otel_http::{self, ClientRequestOptions};
-use crate::policies::PolicyRegistry;
+use crate::policies::{LoadBalancingPolicy, PolicyRegistry};
 use crate::routers::{header_utils, RouterTrait, WorkerManagement};
 use async_trait::async_trait;
 use axum::{
@@ -18,6 +18,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
+use serde::ser::{Serialize, SerializeMap, Serializer};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,6 +27,140 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+/// Zero-copy serializing overlay for vLLM prefill requests.
+///
+/// Borrows the original JSON payload and applies the small set of top-level
+/// prefill field overrides (`max_tokens=1`, `stream=false`, `kv_transfer_params`,
+/// etc.) during serialization without cloning large prompt/message arrays.
+pub struct PrefillRequestOverlay<'a> {
+    original: &'a Value,
+    path: &'a str,
+    kv_transfer_params: Option<&'a Value>,
+}
+
+impl<'a> PrefillRequestOverlay<'a> {
+    pub fn new(original: &'a Value, path: &'a str, kv_transfer_params: Option<&'a Value>) -> Self {
+        Self {
+            original,
+            path,
+            kv_transfer_params,
+        }
+    }
+}
+
+struct SamplingParamsOverlay<'a>(&'a serde_json::Map<String, Value>);
+
+impl Serialize for SamplingParamsOverlay<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(None)?;
+        for (k, v) in self.0 {
+            if k == "max_tokens" {
+                continue;
+            }
+            if k == "min_tokens" && v.as_u64().is_some_and(|n| n > 1) {
+                map.serialize_entry("min_tokens", &1u64)?;
+            } else {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.serialize_entry("max_tokens", &1u64)?;
+        map.end()
+    }
+}
+
+struct DefaultPrefillSamplingParams;
+
+impl Serialize for DefaultPrefillSamplingParams {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("max_tokens", &1u64)?;
+        map.serialize_entry("min_tokens", &1u64)?;
+        map.end()
+    }
+}
+
+struct NullSamplingParamsOverride;
+
+impl Serialize for NullSamplingParamsOverride {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry("max_tokens", &1u64)?;
+        map.end()
+    }
+}
+
+impl Serialize for PrefillRequestOverlay<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let Value::Object(orig_map) = self.original else {
+            return self.original.serialize(serializer);
+        };
+
+        let is_generate = self.path.contains("inference/v1/generate");
+        let is_responses = !is_generate && self.path.contains("/v1/responses");
+
+        let mut map = serializer.serialize_map(None)?;
+        for (k, v) in orig_map {
+            match k.as_str() {
+                "stream_options" | "stream" => continue,
+                "kv_transfer_params" if self.kv_transfer_params.is_some() => continue,
+                "sampling_params" if is_generate => continue,
+                "max_output_tokens" if is_responses => continue,
+                "max_tokens" if !is_generate && !is_responses => continue,
+                "max_completion_tokens" if !is_generate && !is_responses => {
+                    map.serialize_entry("max_completion_tokens", &1u64)?;
+                }
+                "min_tokens"
+                    if !is_generate && !is_responses && v.as_u64().is_some_and(|n| n > 1) =>
+                {
+                    map.serialize_entry("min_tokens", &1u64)?;
+                }
+                _ => {
+                    map.serialize_entry(k, v)?;
+                }
+            }
+        }
+
+        if is_generate {
+            match orig_map.get("sampling_params") {
+                Some(Value::Object(sp)) => {
+                    map.serialize_entry("sampling_params", &SamplingParamsOverlay(sp))?;
+                }
+                Some(Value::Null) => {
+                    map.serialize_entry("sampling_params", &NullSamplingParamsOverride)?;
+                }
+                Some(other) => {
+                    map.serialize_entry("sampling_params", other)?;
+                }
+                None => {
+                    map.serialize_entry("sampling_params", &DefaultPrefillSamplingParams)?;
+                }
+            }
+        } else if is_responses {
+            map.serialize_entry("max_output_tokens", &1u64)?;
+        } else {
+            map.serialize_entry("max_tokens", &1u64)?;
+        }
+
+        map.serialize_entry("stream", &false)?;
+        if let Some(kv) = self.kv_transfer_params {
+            map.serialize_entry("kv_transfer_params", kv)?;
+        }
+        map.end()
+    }
+}
 
 /// Mooncake prefill bootstrap info (engine_id per dp_rank)
 #[derive(Debug, Clone)]
@@ -575,6 +710,7 @@ impl VllmPDRouter {
     /// - For other OpenAI endpoints (chat/completions): patch max_tokens, max_completion_tokens, min_tokens
     ///
     /// stream=false and stream_options removal are always applied at top level.
+    #[cfg(test)]
     fn prepare_prefill_request(mut request: Value, path: &str) -> Value {
         if path.contains("inference/v1/generate") {
             // Generate API: max_tokens and min_tokens are in sampling_params
@@ -634,11 +770,23 @@ impl VllmPDRouter {
             .collect()
     }
 
+    /// Serialize request JSON to text only when at least one policy needs request text.
+    fn maybe_serialize_request_text(
+        request_json: &Value,
+        prefill_policy: &Arc<dyn LoadBalancingPolicy>,
+        decode_policy: &Arc<dyn LoadBalancingPolicy>,
+    ) -> Option<String> {
+        if prefill_policy.needs_request_text() || decode_policy.needs_request_text() {
+            serde_json::to_string(request_json).ok()
+        } else {
+            None
+        }
+    }
+
     /// Select worker using policy-based load balancing
     fn select_worker_with_policy(
-        &self,
         instances: &[(String, String)],
-        is_prefill: bool,
+        policy: &Arc<dyn LoadBalancingPolicy>,
         request_text: Option<&str>,
     ) -> Option<usize> {
         if instances.is_empty() {
@@ -647,13 +795,6 @@ impl VllmPDRouter {
 
         // Convert instances to workers for policy selection
         let workers = Self::instances_to_workers(instances);
-
-        // Get the appropriate policy
-        let policy = if is_prefill {
-            self.policy_registry.get_prefill_policy()
-        } else {
-            self.policy_registry.get_decode_policy()
-        };
 
         // Use policy to select worker
         policy.select_worker(&workers, request_text)
@@ -696,11 +837,15 @@ impl VllmPDRouter {
         }
 
         // Use policy-based load balancing to select prefill and decode workers
-        let request_text = serde_json::to_string(&request_json).ok();
+        let prefill_policy = self.policy_registry.get_prefill_policy();
+        let decode_policy = self.policy_registry.get_decode_policy();
+        let request_text =
+            Self::maybe_serialize_request_text(&request_json, &prefill_policy, &decode_policy);
         let request_str = request_text.as_deref();
 
         let prefill_idx =
-            match self.select_worker_with_policy(&prefill_instances, true, request_str) {
+            match Self::select_worker_with_policy(&prefill_instances, &prefill_policy, request_str)
+            {
                 Some(idx) => idx,
                 None => {
                     RouterMetrics::record_pd_error("server_selection");
@@ -712,18 +857,18 @@ impl VllmPDRouter {
                 }
             };
 
-        let decode_idx = match self.select_worker_with_policy(&decode_instances, false, request_str)
-        {
-            Some(idx) => idx,
-            None => {
-                RouterMetrics::record_pd_error("server_selection");
-                return (
-                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
-                    "Decode policy failed to select a worker".to_string(),
-                )
-                    .into_response();
-            }
-        };
+        let decode_idx =
+            match Self::select_worker_with_policy(&decode_instances, &decode_policy, request_str) {
+                Some(idx) => idx,
+                None => {
+                    RouterMetrics::record_pd_error("server_selection");
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        "Decode policy failed to select a worker".to_string(),
+                    )
+                        .into_response();
+                }
+            };
 
         let (prefill_http, prefill_zmq) = &prefill_instances[prefill_idx];
         let (decode_http, decode_zmq) = &decode_instances[decode_idx];
@@ -902,8 +1047,15 @@ impl VllmPDRouter {
         // DO NOT add P2P metadata to internal request_id - let vLLM generate clean internal IDs
         // The P2P metadata will be sent in X-Request-Id header instead
 
-        // Prepare prefill request (max_tokens=1 to force prefill-only mode)
-        let mut prefill_request = Self::prepare_prefill_request(request_json.clone(), path);
+        let needs_logprobs = request_json.get("logprobs").is_some()
+            || request_json
+                .get("echo")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let is_streaming = request_json
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         // Generate a connector-specific transfer_id (None for NIXL)
         let transfer_id = self.generate_transfer_id();
@@ -917,8 +1069,8 @@ impl VllmPDRouter {
             prefill_dp_rank = Some(rank);
         }
 
-        // Add kv_transfer_params for KV connector support at top level
-        prefill_request["kv_transfer_params"] = self.build_prefill_kv_transfer_params(
+        // Build kv_transfer_params for KV connector support at top level
+        let prefill_kv_params = self.build_prefill_kv_transfer_params(
             transfer_id.as_deref(),
             Some(&decode_base_http),
             prefill_dp_rank,
@@ -940,17 +1092,10 @@ impl VllmPDRouter {
                     .get_nixl_push_identity(&prefill_url_key, prefill_dp_rank)
                     .is_some());
 
-        let needs_logprobs = request_json.get("logprobs").is_some()
-            || request_json
-                .get("echo")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let is_streaming = request_json
-            .get("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
-        let prefill_request_str = serde_json::to_string(&prefill_request)
+        // Serialize prefill request through borrowing overlay without cloning request_json
+        let prefill_overlay =
+            PrefillRequestOverlay::new(&request_json, path, Some(&prefill_kv_params));
+        let prefill_request_str = serde_json::to_string(&prefill_overlay)
             .map_err(|e| format!("Failed to serialize prefill request: {}", e))?;
 
         let prefill_request_url = format!("http://{}{}", prefill_base_http, path);
@@ -958,86 +1103,87 @@ impl VllmPDRouter {
         // Stage 1: dispatch prefill.
         // Sequential mode: send now and await — decode kv_transfer_params come from the prefill response.
         // Concurrent mode: skip; prefill is sent concurrently with decode in Stage 2 via tokio::join!.
-        let prefill_response_json: Option<Value> = if is_concurrent_dispatch {
-            None
-        } else {
-            debug!(
-                "Stage 1: Sending prefill-only request (max_tokens=1) to prefill server at http://{}",
-                prefill_http
-            );
-            self.start_profiling(&format!("http://{}", prefill_base_http))
-                .await;
+        let (prefill_response_json, concurrent_prefill_body): (Option<Value>, Option<String>) =
+            if is_concurrent_dispatch {
+                (None, Some(prefill_request_str))
+            } else {
+                debug!(
+                    "Stage 1: Sending prefill-only request (max_tokens=1) to prefill server at http://{}",
+                    prefill_http
+                );
+                self.start_profiling(&format!("http://{}", prefill_base_http))
+                    .await;
 
-            let prefill_response = match otel_http::send_client_request(
-                build_prefill_request_builder(
-                    &self.http_client,
-                    &prefill_request_url,
-                    &request_id,
-                    prefill_dp_rank,
+                let prefill_response = match otel_http::send_client_request(
+                    build_prefill_request_builder(
+                        &self.http_client,
+                        &prefill_request_url,
+                        &request_id,
+                        prefill_dp_rank,
+                    )
+                    .body(prefill_request_str),
+                    headers,
+                    ClientRequestOptions {
+                        method: "POST",
+                        url: &prefill_request_url,
+                        route: Some(path),
+                        request_phase: Some("prefill"),
+                    },
                 )
-                .body(prefill_request_str.clone()),
-                headers,
-                ClientRequestOptions {
-                    method: "POST",
-                    url: &prefill_request_url,
-                    route: Some(path),
-                    request_phase: Some("prefill"),
-                },
-            )
-            .await
-            {
-                Ok(resp) => resp,
-                Err(e) => {
-                    let full_error = error_chain(&e);
+                .await
+                {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        let full_error = error_chain(&e);
+                        let duration = start_time.elapsed();
+                        RouterMetrics::record_pd_prefill_error(prefill_http);
+                        RouterMetrics::record_pd_request(path);
+                        RouterMetrics::record_pd_request_duration(path, duration);
+                        return Err(format!(
+                            "Prefill request failed to {}: {}",
+                            prefill_http, full_error
+                        ));
+                    }
+                };
+
+                let prefill_status = prefill_response.status();
+                debug!("Prefill server responded with status: {}", prefill_status);
+
+                if !prefill_status.is_success() {
                     let duration = start_time.elapsed();
                     RouterMetrics::record_pd_prefill_error(prefill_http);
                     RouterMetrics::record_pd_request(path);
                     RouterMetrics::record_pd_request_duration(path, duration);
+                    let error_body = prefill_response.text().await.unwrap_or_default();
                     return Err(format!(
-                        "Prefill request failed to {}: {}",
-                        prefill_http, full_error
+                        "Prefill server error {}: {}",
+                        prefill_status, error_body
                     ));
                 }
+
+                // Extract kv_transfer_params from prefill response
+                let prefill_response_text = prefill_response.text().await.map_err(|e| {
+                    let full_error = error_chain(&e);
+                    format!(
+                        "Failed to read prefill response from {}: {}",
+                        prefill_http, full_error
+                    )
+                })?;
+
+                debug!("Prefill response body: {}", prefill_response_text);
+
+                let prefill_json: Value = serde_json::from_str(&prefill_response_text)
+                    .map_err(|e| format!("Failed to parse prefill response as JSON: {}", e))?;
+
+                // Stop profiling on prefill server once we have its response.
+                self.stop_profiling(&format!("http://{}", prefill_base_http))
+                    .await;
+
+                (Some(prefill_json), None)
             };
 
-            let prefill_status = prefill_response.status();
-            debug!("Prefill server responded with status: {}", prefill_status);
-
-            if !prefill_status.is_success() {
-                let duration = start_time.elapsed();
-                RouterMetrics::record_pd_prefill_error(prefill_http);
-                RouterMetrics::record_pd_request(path);
-                RouterMetrics::record_pd_request_duration(path, duration);
-                let error_body = prefill_response.text().await.unwrap_or_default();
-                return Err(format!(
-                    "Prefill server error {}: {}",
-                    prefill_status, error_body
-                ));
-            }
-
-            // Extract kv_transfer_params from prefill response
-            let prefill_response_text = prefill_response.text().await.map_err(|e| {
-                let full_error = error_chain(&e);
-                format!(
-                    "Failed to read prefill response from {}: {}",
-                    prefill_http, full_error
-                )
-            })?;
-
-            debug!("Prefill response body: {}", prefill_response_text);
-
-            let prefill_json: Value = serde_json::from_str(&prefill_response_text)
-                .map_err(|e| format!("Failed to parse prefill response as JSON: {}", e))?;
-
-            // Stop profiling on prefill server once we have its response.
-            self.stop_profiling(&format!("http://{}", prefill_base_http))
-                .await;
-
-            Some(prefill_json)
-        };
-
-        // Prepare decode request
-        let mut decode_request = request_json.clone();
+        // Prepare decode request by moving request_json without cloning
+        let mut decode_request = request_json;
         if let Some(params) = self
             .build_decode_kv_transfer_params(
                 &prefill_url_key,
@@ -1094,7 +1240,7 @@ impl VllmPDRouter {
         // Concurrent dispatch: run prefill and decode concurrently via tokio::join! so the prefill
         // task is always guaranteed to execute (unlike fire-and-forget tokio::spawn, which
         // can be silently dropped under load) and both HTTP sends start at the same time.
-        if is_concurrent_dispatch {
+        if let Some(prefill_request_str) = concurrent_prefill_body {
             self.start_profiling(&format!("http://{}", prefill_base_http))
                 .await;
             // Capture references rather than clones — tokio::join! polls both futures on the
@@ -1287,14 +1433,28 @@ impl VllmPDRouter {
         debug!("ENTERED process_vllm_two_stage_request method");
         let start_time = Instant::now();
 
-        if let Some((prefill_request, decode_request, request_id)) = self
+        let needs_logprobs = original_request.get("logprobs").is_some()
+            || original_request
+                .get("echo")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let is_streaming = original_request
+            .get("stream")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if let Some((prefill_body, decode_kv_params, request_id)) = self
             .try_build_concurrent_requests(&original_request, &prefill_worker, &decode_worker, path)
             .await
         {
+            let mut decode_request = original_request;
+            decode_request["kv_transfer_params"] = decode_kv_params;
             return self
                 .process_concurrent_two_stage(
-                    prefill_request,
+                    prefill_body,
                     decode_request,
+                    needs_logprobs,
+                    is_streaming,
                     prefill_worker,
                     decode_worker,
                     request_id,
@@ -1329,21 +1489,22 @@ impl VllmPDRouter {
             "  📋 Our headers: Authorization: Bearer $OPENAI_API_KEY, X-Request-Id: {{request_id}}"
         );
 
-        // Stage 1: Prepare prefill request with max_tokens=1 and kv_transfer_params
-        let mut prefill_request = Self::prepare_prefill_request(original_request.clone(), path);
-
         // Generate a connector-specific transfer_id (None for NIXL)
         let transfer_id = self.generate_transfer_id();
 
-        // Add kv_transfer_params for KV connector support at top level
+        // Build kv_transfer_params for KV connector support at top level
         let decode_base_url = decode_worker.base_url().to_string();
-        prefill_request["kv_transfer_params"] = self
+        let prefill_kv_params = self
             .build_prefill_kv_transfer_params(
                 transfer_id.as_deref(),
                 Some(&decode_base_url),
                 decode_worker.dp_rank(),
             )
             .map_err(|reason| PDRouterError::InvalidConfiguration { reason })?;
+
+        // Stage 1: Borrow original_request through PrefillRequestOverlay (max_tokens=1 + kv_transfer_params)
+        let prefill_overlay =
+            PrefillRequestOverlay::new(&original_request, path, Some(&prefill_kv_params));
 
         debug!(
             "Added kv_transfer_params to prefill request for {:?} connector",
@@ -1370,7 +1531,7 @@ impl VllmPDRouter {
         }
         debug!(
             "📤 Prefill request payload: {}",
-            serde_json::to_string_pretty(&prefill_request).unwrap_or_default()
+            serde_json::to_string_pretty(&prefill_overlay).unwrap_or_default()
         );
 
         // Start profiling on prefill server
@@ -1395,7 +1556,7 @@ impl VllmPDRouter {
             dp_utils::add_dp_rank_header(prefill_request_builder, prefill_dp_rank);
 
         let prefill_response = match otel_http::send_client_request(
-            prefill_request_builder.json(&prefill_request),
+            prefill_request_builder.json(&prefill_overlay),
             headers,
             ClientRequestOptions {
                 method: "POST",
@@ -1480,8 +1641,8 @@ impl VllmPDRouter {
 
         debug!("✅ vLLM Stage 1 completed, starting Stage 2 - Decode");
 
-        // Stage 2: Prepare decode request with kv_transfer_params
-        let mut decode_request = original_request.clone();
+        // Stage 2: Move original_request into decode request without cloning
+        let mut decode_request = original_request;
         if let Some(params) = self
             .build_decode_kv_transfer_params(
                 &prefill_base_url,
@@ -1594,17 +1755,6 @@ impl VllmPDRouter {
             RouterMetrics::record_pd_decode_error(&decode_base_url);
         }
 
-        // Check if logprobs merging is needed
-        let needs_logprobs = original_request.get("logprobs").is_some()
-            || original_request
-                .get("echo")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let is_streaming = original_request
-            .get("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
         // If logprobs requested and non-streaming, merge prefill and decode logprobs
         if needs_logprobs && !is_streaming {
             debug!("Logprobs requested and non-streaming - merging prefill and decode logprobs");
@@ -1683,7 +1833,7 @@ impl VllmPDRouter {
         prefill_worker: &Arc<dyn Worker>,
         decode_worker: &Arc<dyn Worker>,
         path: &str,
-    ) -> Option<(Value, Value, String)> {
+    ) -> Option<(String, Value, String)> {
         if !matches!(self.kv_connector, KvConnector::Nixl) {
             return None;
         }
@@ -1698,23 +1848,24 @@ impl VllmPDRouter {
         let request_id = Self::generate_vllm_request_id(&prefill_zmq_addr, &decode_zmq_addr);
 
         let decode_base_url = decode_worker.base_url().to_string();
-        let mut prefill_request = Self::prepare_prefill_request(original_request.clone(), path);
-        prefill_request["kv_transfer_params"] = self
+        let prefill_kv_params = self
             .build_prefill_kv_transfer_params(None, Some(&decode_base_url), decode_worker.dp_rank())
             .ok()?;
+        let prefill_overlay =
+            PrefillRequestOverlay::new(original_request, path, Some(&prefill_kv_params));
+        let prefill_body = serde_json::to_string(&prefill_overlay).ok()?;
+        let decode_kv_params = Self::build_nixl_push_decode_params(&identity, &request_id);
 
-        let mut decode_request = original_request.clone();
-        decode_request["kv_transfer_params"] =
-            Self::build_nixl_push_decode_params(&identity, &request_id);
-
-        Some((prefill_request, decode_request, request_id))
+        Some((prefill_body, decode_kv_params, request_id))
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn process_concurrent_two_stage(
         &self,
-        prefill_request: Value,
+        prefill_body: String,
         decode_request: Value,
+        needs_logprobs: bool,
+        is_streaming: bool,
         prefill_worker: Arc<dyn Worker>,
         decode_worker: Arc<dyn Worker>,
         request_id: String,
@@ -1751,7 +1902,7 @@ impl VllmPDRouter {
 
         let (prefill_result, decode_result) = tokio::join!(
             otel_http::send_client_request(
-                stage_builder(&prefill_url, prefill_dp_rank).json(&prefill_request),
+                stage_builder(&prefill_url, prefill_dp_rank).body(prefill_body),
                 headers,
                 ClientRequestOptions {
                     method: "POST",
@@ -1834,15 +1985,6 @@ impl VllmPDRouter {
         };
         decode_worker.decrement_load();
 
-        let needs_logprobs = decode_request.get("logprobs").is_some()
-            || decode_request
-                .get("echo")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-        let is_streaming = decode_request
-            .get("stream")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
         let prefill_http = prefill_base_url
             .strip_prefix("http://")
             .unwrap_or(&prefill_base_url);
@@ -2218,7 +2360,10 @@ impl RouterTrait for VllmPDRouter {
             }
 
             // Select workers using policy with headers for consistent hash
-            let request_text = serde_json::to_string(&request_json).ok();
+            let prefill_policy = self.policy_registry.get_prefill_policy();
+            let decode_policy = self.policy_registry.get_decode_policy();
+            let request_text =
+                Self::maybe_serialize_request_text(&request_json, &prefill_policy, &decode_policy);
             let request_str = request_text.as_deref();
             let request_headers: Option<HashMap<String, String>> = headers.map(|h| {
                 h.iter()
@@ -2230,9 +2375,6 @@ impl RouterTrait for VllmPDRouter {
                     })
                     .collect()
             });
-
-            let prefill_policy = self.policy_registry.get_prefill_policy();
-            let decode_policy = self.policy_registry.get_decode_policy();
 
             let prefill_idx = match prefill_policy.select_worker_with_headers(
                 &prefill_workers,
@@ -2389,7 +2531,10 @@ impl RouterTrait for VllmPDRouter {
             }
 
             // Select workers using policy with headers for consistent hash
-            let request_text = serde_json::to_string(&request_json).ok();
+            let prefill_policy = self.policy_registry.get_prefill_policy();
+            let decode_policy = self.policy_registry.get_decode_policy();
+            let request_text =
+                Self::maybe_serialize_request_text(&request_json, &prefill_policy, &decode_policy);
             let request_str = request_text.as_deref();
             let request_headers: Option<HashMap<String, String>> = headers.map(|h| {
                 h.iter()
@@ -2401,9 +2546,6 @@ impl RouterTrait for VllmPDRouter {
                     })
                     .collect()
             });
-
-            let prefill_policy = self.policy_registry.get_prefill_policy();
-            let decode_policy = self.policy_registry.get_decode_policy();
 
             let prefill_idx = match prefill_policy.select_worker_with_headers(
                 &prefill_workers,
@@ -2611,7 +2753,10 @@ impl RouterTrait for VllmPDRouter {
             }
 
             // Select workers using policy with headers for consistent hash
-            let request_text = serde_json::to_string(&request_json).ok();
+            let prefill_policy = self.policy_registry.get_prefill_policy();
+            let decode_policy = self.policy_registry.get_decode_policy();
+            let request_text =
+                Self::maybe_serialize_request_text(&request_json, &prefill_policy, &decode_policy);
             let request_str = request_text.as_deref();
             let request_headers: Option<HashMap<String, String>> = headers.map(|h| {
                 h.iter()
@@ -2623,9 +2768,6 @@ impl RouterTrait for VllmPDRouter {
                     })
                     .collect()
             });
-
-            let prefill_policy = self.policy_registry.get_prefill_policy();
-            let decode_policy = self.policy_registry.get_decode_policy();
 
             let prefill_idx = match prefill_policy.select_worker_with_headers(
                 &prefill_workers,
@@ -2988,5 +3130,172 @@ mod tests {
     fn test_moriio_write_decode_params_includes_remote_dp_rank_when_dp_size_gt_1() {
         let params = moriio_write_decode_params(Some("tx-abc"), 4, Some(2));
         assert_eq!(params["remote_dp_rank"], 2);
+    }
+
+    // --- PrefillRequestOverlay equivalence tests ---
+
+    #[test]
+    fn test_prefill_overlay_matches_prepare_prefill_request_across_endpoints() {
+        let kv_params = json!({
+            "do_remote_decode": true,
+            "do_remote_prefill": false,
+            "remote_engine_id": null
+        });
+
+        let cases = vec![
+            (
+                "/v1/chat/completions",
+                json!({
+                    "model": "test",
+                    "messages": [{"role": "user", "content": "hello world"}],
+                    "max_tokens": 512,
+                    "max_completion_tokens": 256,
+                    "min_tokens": 64,
+                    "stream": true,
+                    "stream_options": {"include_usage": true},
+                    "temperature": 0.7
+                }),
+            ),
+            (
+                "/v1/completions",
+                json!({
+                    "model": "test",
+                    "prompt": "hello",
+                    "max_tokens": 512,
+                    "min_tokens": 0,
+                    "stream": false
+                }),
+            ),
+            (
+                "/v1/responses",
+                json!({
+                    "model": "test",
+                    "input": "hello",
+                    "max_output_tokens": 1024,
+                    "stream": true,
+                    "stream_options": {"include_usage": true}
+                }),
+            ),
+            (
+                "/v1/responses",
+                json!({
+                    "model": "test",
+                    "input": "hello"
+                }),
+            ),
+            (
+                "/inference/v1/generate",
+                json!({
+                    "token_ids": [1, 2, 3],
+                    "sampling_params": {
+                        "max_tokens": 512,
+                        "min_tokens": 50,
+                        "temperature": 0.7
+                    },
+                    "stream": true,
+                    "stream_options": {"include_usage": true}
+                }),
+            ),
+            (
+                "/inference/v1/generate",
+                json!({
+                    "token_ids": [1, 2, 3],
+                    "sampling_params": {
+                        "max_tokens": 512,
+                        "min_tokens": 0
+                    }
+                }),
+            ),
+            (
+                "/inference/v1/generate",
+                json!({
+                    "token_ids": [1, 2, 3]
+                }),
+            ),
+        ];
+
+        for (path, original) in cases {
+            let mut expected = VllmPDRouter::prepare_prefill_request(original.clone(), path);
+            expected["kv_transfer_params"] = kv_params.clone();
+
+            let overlay = PrefillRequestOverlay::new(&original, path, Some(&kv_params));
+            let serialized = serde_json::to_string(&overlay).expect("overlay should serialize");
+            let actual: Value =
+                serde_json::from_str(&serialized).expect("overlay JSON should parse");
+            assert_eq!(actual, expected, "overlay mismatch for path {path}");
+        }
+    }
+
+    // --- Conditional policy text serialization tests ---
+
+    #[derive(Debug)]
+    struct MockPolicy {
+        needs_text: bool,
+    }
+
+    impl LoadBalancingPolicy for MockPolicy {
+        fn select_worker(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            _request_text: Option<&str>,
+        ) -> Option<usize> {
+            (!workers.is_empty()).then_some(0)
+        }
+
+        fn select_worker_with_headers(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            _request_text: Option<&str>,
+            _headers: Option<&crate::policies::RequestHeaders>,
+        ) -> Option<usize> {
+            (!workers.is_empty()).then_some(0)
+        }
+
+        fn name(&self) -> &'static str {
+            if self.needs_text {
+                "mock_needs_text"
+            } else {
+                "mock_stateless"
+            }
+        }
+
+        fn needs_request_text(&self) -> bool {
+            self.needs_text
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    fn test_maybe_serialize_request_text_skips_when_stateless() {
+        let request_json = json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "x".repeat(1024)}]
+        });
+        let stateless_a: Arc<dyn LoadBalancingPolicy> = Arc::new(MockPolicy { needs_text: false });
+        let stateless_b: Arc<dyn LoadBalancingPolicy> = Arc::new(MockPolicy { needs_text: false });
+        let text_reader: Arc<dyn LoadBalancingPolicy> = Arc::new(MockPolicy { needs_text: true });
+
+        assert!(
+            VllmPDRouter::maybe_serialize_request_text(&request_json, &stateless_a, &stateless_b)
+                .is_none(),
+            "should skip serialization when neither policy needs request text"
+        );
+
+        let expected = serde_json::to_string(&request_json).unwrap();
+        assert_eq!(
+            VllmPDRouter::maybe_serialize_request_text(&request_json, &text_reader, &stateless_b)
+                .as_deref(),
+            Some(expected.as_str()),
+            "should serialize when prefill policy needs request text"
+        );
+        assert_eq!(
+            VllmPDRouter::maybe_serialize_request_text(&request_json, &stateless_a, &text_reader)
+                .as_deref(),
+            Some(expected.as_str()),
+            "should serialize when decode policy needs request text"
+        );
     }
 }

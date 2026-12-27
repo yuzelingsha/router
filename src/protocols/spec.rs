@@ -556,6 +556,10 @@ impl GenerationRequest for ChatCompletionRequest {
         self.model.as_deref()
     }
 
+    fn as_chat_completion_request(&self) -> Option<&ChatCompletionRequest> {
+        Some(self)
+    }
+
     fn extract_text_for_routing(&self) -> String {
         self.session_params
             .as_ref()
@@ -2422,6 +2426,11 @@ pub trait GenerationRequest: Send + Sync {
 
     /// Extract only the small body subset used for Program identity parsing.
     fn extract_program_identity_payload(&self) -> Option<serde_json::Value> {
+        None
+    }
+
+    /// Downcast to `ChatCompletionRequest` when this request is a chat completion request.
+    fn as_chat_completion_request(&self) -> Option<&ChatCompletionRequest> {
         None
     }
 }

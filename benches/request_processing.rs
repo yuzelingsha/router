@@ -1,11 +1,12 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
-use serde_json::{from_str, to_string, to_value, to_vec};
+use serde_json::{from_str, from_value, json, to_string, to_value, to_vec, Value};
 use std::time::Instant;
 
 use vllm_router_rs::protocols::spec::{
     ChatCompletionRequest, ChatMessage, CompletionRequest, GenerateParameters, GenerateRequest,
-    PromptInput, SamplingParams, UserMessageContent,
+    GenerationRequest, PromptInput, SamplingParams, UserMessageContent,
 };
+use vllm_router_rs::routers::http::vllm_pd_router::PrefillRequestOverlay;
 
 /// Create a default GenerateRequest for benchmarks with minimal fields set
 fn default_generate_request() -> GenerateRequest {
@@ -525,6 +526,226 @@ fn benchmark_summary(c: &mut Criterion) {
     group.finish();
 }
 
+fn create_sized_chat_completion_request(target_bytes: usize) -> ChatCompletionRequest {
+    let mut messages = vec![ChatMessage::System {
+        role: "system".to_string(),
+        content: UserMessageContent::Text(
+            "You are a helpful assistant with extensive knowledge.".to_string(),
+        ),
+        name: None,
+    }];
+
+    // Build multi-turn messages until serialized size reaches target_bytes
+    let chunk =
+        "Long-context inference prompt segment with detailed reasoning and technical context. "
+            .repeat(12);
+    let mut approx_bytes = 256;
+    let mut turn = 0usize;
+    while approx_bytes < target_bytes {
+        let user_text = format!("Turn {turn} question: {chunk}");
+        approx_bytes += user_text.len() + 48;
+        messages.push(ChatMessage::User {
+            role: "user".to_string(),
+            content: UserMessageContent::Text(user_text),
+            name: None,
+        });
+        if approx_bytes >= target_bytes {
+            break;
+        }
+        let assistant_text = format!("Turn {turn} answer: {chunk}");
+        approx_bytes += assistant_text.len() + 48;
+        messages.push(ChatMessage::Assistant {
+            role: "assistant".to_string(),
+            content: Some(UserMessageContent::Text(assistant_text)),
+            name: None,
+            tool_calls: None,
+            function_call: None,
+            reasoning: None,
+        });
+        turn += 1;
+    }
+
+    ChatCompletionRequest {
+        model: Some("meta-llama/Llama-3.1-8B-Instruct".to_string()),
+        messages,
+        max_tokens: Some(512),
+        max_completion_tokens: Some(512),
+        min_tokens: Some(16),
+        temperature: Some(0.7),
+        top_p: Some(0.95),
+        stream: true,
+        ..default_chat_completion_request()
+    }
+}
+
+fn legacy_prepare_prefill_request(mut request: Value, path: &str) -> Value {
+    if path.contains("inference/v1/generate") {
+        if let Some(sampling_params) = request.get_mut("sampling_params") {
+            sampling_params["max_tokens"] = json!(1);
+            if let Some(min_tokens) = sampling_params.get("min_tokens").and_then(|v| v.as_u64()) {
+                if min_tokens > 1 {
+                    sampling_params["min_tokens"] = json!(1);
+                }
+            }
+        } else {
+            request["sampling_params"] = json!({"max_tokens": 1, "min_tokens": 1});
+        }
+    } else if path.contains("/v1/responses") {
+        request["max_output_tokens"] = json!(1);
+    } else {
+        request["max_tokens"] = json!(1);
+        if request.get("max_completion_tokens").is_some() {
+            request["max_completion_tokens"] = json!(1);
+        }
+        if let Some(min_tokens) = request.get("min_tokens").and_then(|v| v.as_u64()) {
+            if min_tokens > 1 {
+                request["min_tokens"] = json!(1);
+            }
+        }
+    }
+    request["stream"] = json!(false);
+    if let Some(obj) = request.as_object_mut() {
+        obj.remove("stream_options");
+    }
+    request
+}
+
+fn bench_long_context_optimizations(c: &mut Criterion) {
+    let payload_sizes = [("64KiB", 64 * 1024usize), ("256KiB", 256 * 1024usize)];
+    let prefill_kv = json!({
+        "do_remote_decode": true,
+        "do_remote_prefill": false,
+        "remote_engine_id": null
+    });
+    let decode_kv = json!({
+        "do_remote_decode": false,
+        "do_remote_prefill": true,
+        "remote_engine_id": "prefill-0"
+    });
+
+    // 1. DP HTTP body serialization: to_value + to_vec vs direct to_vec
+    let mut dp_group = c.benchmark_group("dp_http_serialization");
+    for (label, target_bytes) in payload_sizes {
+        let req = create_sized_chat_completion_request(target_bytes);
+        let serialized_len = to_vec(&req).unwrap().len() as u64;
+        dp_group.throughput(Throughput::Bytes(serialized_len));
+
+        dp_group.bench_with_input(
+            BenchmarkId::new("before_to_value", label),
+            &req,
+            |b, req| {
+                b.iter(|| {
+                    let json_val = to_value(black_box(req)).unwrap();
+                    let body = to_vec(&json_val).unwrap();
+                    black_box(body);
+                });
+            },
+        );
+
+        dp_group.bench_with_input(BenchmarkId::new("after_direct", label), &req, |b, req| {
+            b.iter(|| {
+                let body = to_vec(black_box(req)).unwrap();
+                black_box(body);
+            });
+        });
+    }
+    dp_group.finish();
+
+    // 2. gRPC chat request preparation: to_value + from_value vs downcast + clone
+    let mut grpc_group = c.benchmark_group("grpc_chat_prep");
+    for (label, target_bytes) in payload_sizes {
+        let req = create_sized_chat_completion_request(target_bytes);
+        let serialized_len = to_vec(&req).unwrap().len() as u64;
+        grpc_group.throughput(Throughput::Bytes(serialized_len));
+
+        grpc_group.bench_with_input(
+            BenchmarkId::new("before_json_roundtrip", label),
+            &req,
+            |b, req| {
+                b.iter(|| {
+                    let chat: ChatCompletionRequest =
+                        to_value(black_box(req)).and_then(from_value).unwrap();
+                    black_box(chat);
+                });
+            },
+        );
+
+        grpc_group.bench_with_input(
+            BenchmarkId::new("after_downcast_clone", label),
+            &req,
+            |b, req| {
+                b.iter(|| {
+                    let chat_ref = black_box(req).as_chat_completion_request().unwrap();
+                    let chat = chat_ref.clone();
+                    black_box(chat);
+                });
+            },
+        );
+    }
+    grpc_group.finish();
+
+    // 3. vLLM PD stage preparation: unconditional policy to_string + 2x Value::clone
+    //    vs skipped policy to_string + PrefillRequestOverlay + move into decode
+    let mut pd_group = c.benchmark_group("vllm_pd_stage_prep");
+    for (label, target_bytes) in payload_sizes {
+        let req = create_sized_chat_completion_request(target_bytes);
+        let req_val = to_value(&req).unwrap();
+        let serialized_len = to_vec(&req_val).unwrap().len() as u64;
+        pd_group.throughput(Throughput::Bytes(serialized_len));
+
+        pd_group.bench_with_input(
+            BenchmarkId::new("before_policy_str_and_2x_clone", label),
+            &req_val,
+            |b, req_val| {
+                b.iter_batched(
+                    || req_val.clone(),
+                    |original_request| {
+                        let _policy_text = to_string(&original_request).unwrap();
+                        let mut prefill = legacy_prepare_prefill_request(
+                            original_request.clone(),
+                            "/v1/chat/completions",
+                        );
+                        prefill["kv_transfer_params"] = prefill_kv.clone();
+                        let prefill_body = to_string(&prefill).unwrap();
+
+                        let mut decode = original_request.clone();
+                        decode["kv_transfer_params"] = decode_kv.clone();
+                        let decode_body = to_string(&decode).unwrap();
+                        black_box((prefill_body, decode_body));
+                    },
+                    criterion::BatchSize::SmallInput,
+                );
+            },
+        );
+
+        pd_group.bench_with_input(
+            BenchmarkId::new("after_overlay_and_move", label),
+            &req_val,
+            |b, req_val| {
+                b.iter_batched(
+                    || req_val.clone(),
+                    |original_request| {
+                        // Stateless policy: skips policy to_string completely
+                        let overlay = PrefillRequestOverlay::new(
+                            &original_request,
+                            "/v1/chat/completions",
+                            Some(&prefill_kv),
+                        );
+                        let prefill_body = to_string(&overlay).unwrap();
+
+                        let mut decode = original_request;
+                        decode["kv_transfer_params"] = decode_kv.clone();
+                        let decode_body = to_string(&decode).unwrap();
+                        black_box((prefill_body, decode_body));
+                    },
+                    criterion::BatchSize::SmallInput,
+                );
+            },
+        );
+    }
+    pd_group.finish();
+}
+
 criterion_group!(
     benches,
     benchmark_summary,
@@ -532,6 +753,7 @@ criterion_group!(
     bench_json_deserialization,
     bench_direct_json_routing,
     bench_throughput_by_size,
-    bench_full_round_trip
+    bench_full_round_trip,
+    bench_long_context_optimizations
 );
 criterion_main!(benches);
