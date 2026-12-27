@@ -280,6 +280,8 @@ mod dp_e2e_tests {
             profile_timeout_secs: 30,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
             program_scheduling: None,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
         }
     }
 
@@ -329,6 +331,8 @@ mod dp_e2e_tests {
             profile_timeout_secs: 30,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
             program_scheduling: None,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
         }
     }
 
@@ -350,8 +354,10 @@ mod dp_e2e_tests {
         let port: u16 = worker_url.split(':').next_back().unwrap().parse().unwrap();
         clear_captured_requests(port);
 
-        // Create router with dp_size=2
-        let config = make_regular_config(vec![worker_url.clone()], 2);
+        // Create router with dp_size=2 and explicit opt-in transparent proxy
+        let mut config = make_regular_config(vec![worker_url.clone()], 2);
+        config.enable_transparent_proxy = true;
+        config.transparent_proxy_allowed_paths = vec!["/v1".to_string()];
         let app_context = common::create_test_context(config.clone());
         let router = RouterFactory::create_router(&app_context).await.unwrap();
         let router = Arc::from(router);

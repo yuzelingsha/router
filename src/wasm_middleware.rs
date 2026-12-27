@@ -94,6 +94,7 @@ pub struct WasmMiddlewareConfig {
     pub component_path: PathBuf,
     pub sha256_hex: Option<String>,
     pub routes: Vec<String>,
+    pub extra_allowed_routes: Vec<String>,
     pub max_input_bytes: usize,
     pub max_output_bytes: usize,
     pub max_memory_bytes: usize,
@@ -112,6 +113,7 @@ impl WasmMiddlewareConfig {
             component_path: path.into(),
             sha256_hex: None,
             routes: vec![DEFAULT_ROUTE.to_string()],
+            extra_allowed_routes: Vec::new(),
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
@@ -135,6 +137,15 @@ impl WasmMiddlewareConfig {
         if self.routes.is_empty() {
             self.routes.push(DEFAULT_ROUTE.to_string());
         }
+        self
+    }
+
+    pub fn with_extra_allowed_routes(mut self, routes: Vec<String>) -> Self {
+        self.extra_allowed_routes = routes
+            .into_iter()
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .collect();
         self
     }
 
@@ -165,10 +176,19 @@ impl WasmMiddlewareConfig {
             ));
         }
         for route in &self.routes {
-            if !SUPPORTED_WASM_ROUTES
+            let Ok(canonical_route) = crate::middleware::canonicalize_request_path(route) else {
+                return Err(WasmMiddlewareError::InvalidConfig(format!(
+                    "invalid wasm middleware route `{route}`"
+                )));
+            };
+            let is_builtin = SUPPORTED_WASM_ROUTES
                 .iter()
-                .any(|supported| *supported == route)
-            {
+                .any(|supported| *supported == canonical_route);
+            let is_extra_allowed = crate::middleware::is_transparent_proxy_path_allowed(
+                &canonical_route,
+                &self.extra_allowed_routes,
+            );
+            if !is_builtin && !is_extra_allowed {
                 return Err(WasmMiddlewareError::InvalidConfig(format!(
                     "unsupported wasm middleware route `{route}`; \
                      supported routes: {}",
@@ -348,7 +368,11 @@ impl WasmMiddlewareRuntime {
             workers.push(handle);
         }
 
-        let route_set = config.routes.iter().cloned().collect();
+        let route_set = config
+            .routes
+            .iter()
+            .filter_map(|r| crate::middleware::canonicalize_request_path(r).ok())
+            .collect();
         let queue_permits = Arc::new(Semaphore::new(config.queue_capacity));
         Ok(Self {
             inner: Arc::new(RuntimeInner {
@@ -370,7 +394,10 @@ impl WasmMiddlewareRuntime {
     }
 
     pub fn matches_route(&self, path: &str) -> bool {
-        self.inner.route_set.contains(path)
+        let Ok(canonical_path) = crate::middleware::canonicalize_request_path(path) else {
+            return false;
+        };
+        self.inner.route_set.contains(&canonical_path)
     }
 
     pub async fn handle_request(
@@ -635,7 +662,16 @@ pub async fn wasm_on_request_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    let path = request.uri().path().to_string();
+    let path = match crate::middleware::canonicalize_request_path(request.uri().path()) {
+        Ok(canonical) => canonical,
+        Err(_) => {
+            warn!(
+                path = %request.uri().path(),
+                "wasm middleware rejected request with invalid or dot-segment path"
+            );
+            return StatusCode::BAD_REQUEST.into_response();
+        }
+    };
     if !state.runtime.matches_route(&path) {
         return next.run(request).await;
     }
@@ -1112,6 +1148,27 @@ mod tests {
             .with_routes(vec!["/health".into()])
             .validate()
             .expect_err("unsupported route");
+        assert!(matches!(err, WasmMiddlewareError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn extra_allowed_transparent_proxy_route_passes_validation() {
+        WasmMiddlewareConfig::from_path("/tmp/unused.component.wasm")
+            .with_extra_allowed_routes(vec!["/custom/infer".into()])
+            .with_routes(vec![
+                "/v1/chat/completions/".into(),
+                "/custom/infer/".into(),
+            ])
+            .validate()
+            .expect("canonicalized builtin and allowlisted routes should validate");
+    }
+
+    #[test]
+    fn dot_segment_route_fails_validation() {
+        let err = WasmMiddlewareConfig::from_path("/tmp/unused.component.wasm")
+            .with_routes(vec!["/v1/chat/../chat/completions".into()])
+            .validate()
+            .expect_err("dot-segment route must be rejected");
         assert!(matches!(err, WasmMiddlewareError::InvalidConfig(_)));
     }
 }

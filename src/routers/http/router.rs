@@ -151,6 +151,8 @@ pub struct Router {
     worker_startup_check_interval_secs: u64,
     intra_node_data_parallel_size: usize,
     api_key: Option<String>,
+    enable_transparent_proxy: bool,
+    transparent_proxy_allowed_paths: Vec<String>,
     retry_config: RetryConfig,
     circuit_breaker_config: CircuitBreakerConfig,
     health_config: HealthConfig,
@@ -355,6 +357,11 @@ impl Router {
                 .worker_startup_check_interval_secs,
             intra_node_data_parallel_size: ctx.router_config.intra_node_data_parallel_size,
             api_key: ctx.router_config.api_key.clone(),
+            enable_transparent_proxy: ctx.router_config.enable_transparent_proxy,
+            transparent_proxy_allowed_paths: ctx
+                .router_config
+                .transparent_proxy_allowed_paths
+                .clone(),
             retry_config: ctx.router_config.effective_retry_config(),
             circuit_breaker_config: core_cb_config,
             health_config,
@@ -2514,9 +2521,30 @@ impl RouterTrait for Router {
             request_builder = request_builder.json(&body);
         }
 
-        // Add authorization if configured
+        // Add authorization if configured and the target path is explicitly allowed.
+        // Internal explicit routes (e.g. /v1/responses) and configured transparent proxy
+        // allowlist paths may receive the backend worker API key; unallowed paths must not.
         if let Some(ref key) = self.api_key {
-            request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
+            let api_key_allowed = match crate::middleware::canonicalize_request_path(path) {
+                Ok(canonical_path) => {
+                    canonical_path == "/v1/responses"
+                        || (self.enable_transparent_proxy
+                            && crate::middleware::is_transparent_proxy_path_allowed(
+                                &canonical_path,
+                                &self.transparent_proxy_allowed_paths,
+                            ))
+                }
+                Err(_) => false,
+            };
+            if api_key_allowed {
+                request_builder =
+                    request_builder.header("Authorization", format!("Bearer {}", key));
+            } else {
+                warn!(
+                    path = %path,
+                    "Refusing to forward backend worker api_key to unallowed transparent proxy path"
+                );
+            }
         }
 
         // Send request
@@ -2674,6 +2702,8 @@ mod tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
             client: Client::new(),
             retry_config: RetryConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
@@ -2705,6 +2735,8 @@ mod tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
             client: Client::new(),
             retry_config: RetryConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),
@@ -2969,6 +3001,8 @@ mod tests {
             worker_startup_check_interval_secs: 1,
             intra_node_data_parallel_size: 1,
             api_key: None,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
             client: Client::new(),
             retry_config: RetryConfig::default(),
             circuit_breaker_config: CircuitBreakerConfig::default(),

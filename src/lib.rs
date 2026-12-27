@@ -251,6 +251,8 @@ impl Router {
                 self.enable_program_scheduling,
                 self.program_scheduling_config_json.as_deref(),
             )?,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
         })
     }
 }

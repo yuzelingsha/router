@@ -88,6 +88,12 @@ pub struct RouterConfig {
     /// Optional Program-level admission and continuity scheduling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_scheduling: Option<ProgramSchedulingConfig>,
+    /// Enable transparent proxy fallback for unmatched routes (default: false)
+    #[serde(default)]
+    pub enable_transparent_proxy: bool,
+    /// Allowed path prefixes when transparent proxy fallback is enabled
+    #[serde(default)]
+    pub transparent_proxy_allowed_paths: Vec<String>,
 }
 
 fn default_profile_timeout_secs() -> u64 {
@@ -909,6 +915,8 @@ impl Default for RouterConfig {
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
             program_scheduling: None,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
         }
     }
 }
@@ -1626,6 +1634,8 @@ mod tests {
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
             program_scheduling: None,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
         };
 
         assert!(config.mode.is_pd_mode());
@@ -1693,6 +1703,8 @@ mod tests {
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
             program_scheduling: None,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
         };
 
         assert!(!config.mode.is_pd_mode());
@@ -1756,6 +1768,8 @@ mod tests {
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
             program_scheduling: None,
+            enable_transparent_proxy: false,
+            transparent_proxy_allowed_paths: vec![],
         };
 
         assert!(config.has_service_discovery());

@@ -103,6 +103,18 @@ async fn sink_handler() -> Response {
 /// Transparent proxy handler for unmatched routes
 /// Routes requests through the router's route_transparent method
 async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Request) -> Response {
+    // Canonicalize path and enforce explicit allowlist before reading body or forwarding
+    let path = match middleware::canonicalize_request_path(req.uri().path()) {
+        Ok(canonical) => canonical,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    if !middleware::is_transparent_proxy_path_allowed(
+        &path,
+        &state.context.router_config.transparent_proxy_allowed_paths,
+    ) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     let headers = req.headers().clone();
 
     // Check authorization
@@ -110,8 +122,7 @@ async fn transparent_proxy_handler(State(state): State<Arc<AppState>>, req: Requ
         return response;
     }
 
-    // Extract path and method
-    let path = req.uri().path().to_string();
+    // Extract method
     let method = req.method().clone();
 
     // Read body
@@ -784,7 +795,7 @@ pub fn build_app_with_wasm_middleware(
             get(v1_responses_list_input_items),
         );
 
-    if let Some(runtime) = wasm_runtime {
+    if let Some(runtime) = wasm_runtime.clone() {
         protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
             crate::wasm_middleware::WasmRouteMiddlewareState {
                 runtime,
@@ -823,12 +834,44 @@ pub fn build_app_with_wasm_middleware(
         .route("/workers/{url}", get(get_worker))
         .route("/workers/{url}", delete(delete_worker));
 
-    // Build base app with all routes and middleware
+    // Build base app with all routes and fallback before outer middleware layers
     let base_app = Router::new()
         .merge(protected_routes)
         .merge(public_routes)
         .merge(admin_routes)
-        .merge(worker_routes)
+        .merge(worker_routes);
+
+    // Choose fallback based on transparent proxy mode.
+    // When enabled, wrap transparent_proxy_handler with the same concurrency and WASM middleware
+    // layers as protected_routes so fallback requests cannot bypass security controls.
+    let base_app = if enable_transparent_proxy {
+        let mut transparent_fallback = Router::new()
+            .fallback(transparent_proxy_handler)
+            .with_state(app_state.clone());
+
+        if let Some(runtime) = wasm_runtime {
+            transparent_fallback =
+                transparent_fallback.layer(axum::middleware::from_fn_with_state(
+                    crate::wasm_middleware::WasmRouteMiddlewareState {
+                        runtime,
+                        max_payload_size,
+                    },
+                    crate::wasm_middleware::wasm_on_request_middleware,
+                ));
+        }
+
+        let transparent_fallback =
+            transparent_fallback.layer(axum::middleware::from_fn_with_state(
+                app_state.clone(),
+                middleware::concurrency_limit_middleware,
+            ));
+
+        base_app.fallback_service(transparent_fallback)
+    } else {
+        base_app.fallback(sink_handler)
+    };
+
+    let base_app = base_app
         // Request body size limiting
         .layer(DefaultBodyLimit::max(max_payload_size))
         .layer(tower_http::limit::RequestBodyLimitLayer::new(
@@ -841,18 +884,17 @@ pub fn build_app_with_wasm_middleware(
         base_app
     };
 
-    let base_app = base_app
+    let inner_app = base_app
         .layer(middleware::RequestIdLayer::new(request_id_headers))
-        .layer(create_cors_layer(cors_allowed_origins));
+        .layer(create_cors_layer(cors_allowed_origins))
+        .with_state(app_state);
 
-    // Choose fallback based on transparent proxy mode
-    if enable_transparent_proxy {
-        base_app
-            .fallback(transparent_proxy_handler)
-            .with_state(app_state)
-    } else {
-        base_app.fallback(sink_handler).with_state(app_state)
-    }
+    // Canonicalize request paths (collapse duplicate slashes, reject dot-segments,
+    // strip trailing slashes) BEFORE Axum route matching.
+    Router::new().fallback_service(tower::Layer::layer(
+        &middleware::PathCanonicalizationLayer::new(),
+        inner_app,
+    ))
 }
 
 pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
@@ -1078,8 +1120,19 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     });
 
     // Build the application
-    // Enable transparent proxy for all routing modes
-    let enable_transparent_proxy = true;
+    // Transparent proxy is opt-in (defaults to false) and gated by an explicit allowlist
+    let enable_transparent_proxy = config.router_config.enable_transparent_proxy;
+    if enable_transparent_proxy
+        && config
+            .router_config
+            .transparent_proxy_allowed_paths
+            .is_empty()
+    {
+        warn!(
+            "Transparent proxy is enabled but --transparent-proxy-allowed-paths is empty; \
+             all unmatched routes will return 404"
+        );
+    }
 
     let wasm_runtime = if let Some(path) = config
         .wasm_middleware
@@ -1096,6 +1149,16 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
             .filter(|v| !v.is_empty())
         {
             wasm_config = wasm_config.with_sha256_hex(digest);
+        }
+        if enable_transparent_proxy
+            && !config
+                .router_config
+                .transparent_proxy_allowed_paths
+                .is_empty()
+        {
+            wasm_config = wasm_config.with_extra_allowed_routes(
+                config.router_config.transparent_proxy_allowed_paths.clone(),
+            );
         }
         if !config.wasm_middleware_routes.is_empty() {
             wasm_config = wasm_config.with_routes(config.wasm_middleware_routes.clone());

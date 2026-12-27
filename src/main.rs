@@ -371,6 +371,14 @@ struct CliArgs {
     /// KV connector type for PD disaggregation (nixl or mooncake)
     #[arg(long, value_enum, default_value_t = KvConnector::Nixl)]
     kv_connector: KvConnector,
+
+    /// Enable transparent proxy fallback for unmatched routes (opt-in; disabled by default)
+    #[arg(long, default_value_t = false)]
+    enable_transparent_proxy: bool,
+
+    /// Allowed path prefixes when --enable-transparent-proxy is enabled (repeatable or comma-separated)
+    #[arg(long, num_args = 1.., value_delimiter = ',', action = ArgAction::Append)]
+    transparent_proxy_allowed_paths: Vec<String>,
 }
 
 impl CliArgs {
@@ -596,6 +604,8 @@ impl CliArgs {
             profile_timeout_secs: 10, // Default profiling timeout
             kv_connector: self.kv_connector,
             program_scheduling,
+            enable_transparent_proxy: self.enable_transparent_proxy,
+            transparent_proxy_allowed_paths: self.transparent_proxy_allowed_paths.clone(),
         })
     }
 
@@ -780,6 +790,26 @@ mod tests {
         assert_eq!(
             args.wasm_middleware_routes,
             vec!["/v1/chat/completions", "/v1/completions"]
+        );
+        assert!(!args.enable_transparent_proxy);
+        assert!(args.transparent_proxy_allowed_paths.is_empty());
+    }
+
+    #[test]
+    fn parses_transparent_proxy_options() {
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--enable-transparent-proxy",
+            "--transparent-proxy-allowed-paths",
+            "/custom/a,/custom/b",
+            "--transparent-proxy-allowed-paths",
+            "/custom/c",
+        ])
+        .unwrap();
+        assert!(args.enable_transparent_proxy);
+        assert_eq!(
+            args.transparent_proxy_allowed_paths,
+            vec!["/custom/a", "/custom/b", "/custom/c"]
         );
     }
 

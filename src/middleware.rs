@@ -585,3 +585,259 @@ pub async fn concurrency_limit_middleware(
         }
     }
 }
+
+// ============= Path Canonicalization Middleware =============
+
+/// Error returned when an incoming HTTP request path cannot be safely canonicalized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathCanonicalizationError {
+    MissingLeadingSlash,
+    InvalidCharacter,
+    DotSegment,
+}
+
+fn is_dot_segment(segment: &str) -> bool {
+    if segment == "." || segment == ".." {
+        return true;
+    }
+    // Also detect percent-encoded dot-segments such as `%2e`, `%2E`, `.%2e`, `%2e.`, `%2e%2e`.
+    let bytes = segment.as_bytes();
+    let mut i = 0;
+    let mut dot_count = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'.' {
+            dot_count += 1;
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'2'
+            && (bytes[i + 2] == b'e' || bytes[i + 2] == b'E')
+        {
+            dot_count += 1;
+            i += 3;
+        } else {
+            return false;
+        }
+        if dot_count > 2 {
+            return false;
+        }
+    }
+    dot_count == 1 || dot_count == 2
+}
+
+/// Canonicalize an HTTP request path before route matching and middleware checks.
+///
+/// - Rejects empty paths or paths not starting with `/`.
+/// - Rejects null bytes and backslashes.
+/// - Rejects dot-segments (`.` and `..`, including percent-encoded variants).
+/// - Collapses duplicate slashes (`//` -> `/`).
+/// - Strips trailing slashes (preserving `"/"` for root).
+pub fn canonicalize_request_path(path: &str) -> Result<String, PathCanonicalizationError> {
+    if !path.starts_with('/') {
+        return Err(PathCanonicalizationError::MissingLeadingSlash);
+    }
+    if path.contains('\0') || path.contains('\\') {
+        return Err(PathCanonicalizationError::InvalidCharacter);
+    }
+
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if is_dot_segment(segment) {
+            return Err(PathCanonicalizationError::DotSegment);
+        }
+        segments.push(segment);
+    }
+
+    if segments.is_empty() {
+        Ok("/".to_string())
+    } else {
+        Ok(format!("/{}", segments.join("/")))
+    }
+}
+
+/// Check whether `path` matches any configured transparent-proxy allowlist prefix.
+///
+/// Fails closed (returns `false`) when `allowed_paths` is empty or `path` is invalid.
+/// Prefix matching is enforced on path segment boundaries so `/custom` matches
+/// `/custom` and `/custom/foo`, but not `/custom2`.
+pub fn is_transparent_proxy_path_allowed(path: &str, allowed_paths: &[String]) -> bool {
+    if allowed_paths.is_empty() {
+        return false;
+    }
+    let Ok(canonical_path) = canonicalize_request_path(path) else {
+        return false;
+    };
+
+    allowed_paths.iter().any(|raw_prefix| {
+        let trimmed = raw_prefix.trim();
+        let Ok(canonical_prefix) = canonicalize_request_path(trimmed) else {
+            return false;
+        };
+        if canonical_prefix == "/" {
+            return true;
+        }
+        canonical_path == canonical_prefix
+            || (canonical_path.starts_with(&canonical_prefix)
+                && canonical_path.as_bytes().get(canonical_prefix.len()) == Some(&b'/'))
+    })
+}
+
+/// Tower Layer that canonicalizes incoming request paths prior to Axum route matching.
+#[derive(Clone, Default)]
+pub struct PathCanonicalizationLayer;
+
+impl PathCanonicalizationLayer {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl<S> Layer<S> for PathCanonicalizationLayer {
+    type Service = PathCanonicalizationMiddleware<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        PathCanonicalizationMiddleware { inner }
+    }
+}
+
+/// Tower Service that canonicalizes request URIs and rejects dot-segment paths with 400.
+#[derive(Clone)]
+pub struct PathCanonicalizationMiddleware<S> {
+    inner: S,
+}
+
+impl<S> Service<Request> for PathCanonicalizationMiddleware<S>
+where
+    S: Service<Request, Response = Response> + Send + 'static,
+    S::Error: Send + 'static,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut req: Request) -> Self::Future {
+        let raw_path = req.uri().path();
+        let canonical_path = match canonicalize_request_path(raw_path) {
+            Ok(path) => path,
+            Err(_) => {
+                warn!(path = %raw_path, "Rejected request with invalid or dot-segment path");
+                return Box::pin(std::future::ready(Ok(
+                    StatusCode::BAD_REQUEST.into_response()
+                )));
+            }
+        };
+
+        if canonical_path != raw_path {
+            let mut parts = req.uri().clone().into_parts();
+            let new_path_and_query = match req.uri().query() {
+                Some(query) => format!("{canonical_path}?{query}"),
+                None => canonical_path,
+            };
+            match new_path_and_query.parse() {
+                Ok(pq) => {
+                    parts.path_and_query = Some(pq);
+                    match http::Uri::from_parts(parts) {
+                        Ok(new_uri) => *req.uri_mut() = new_uri,
+                        Err(_) => {
+                            return Box::pin(std::future::ready(Ok(
+                                StatusCode::BAD_REQUEST.into_response()
+                            )));
+                        }
+                    }
+                }
+                Err(_) => {
+                    return Box::pin(std::future::ready(Ok(
+                        StatusCode::BAD_REQUEST.into_response()
+                    )));
+                }
+            }
+        }
+
+        let future = self.inner.call(req);
+        Box::pin(future)
+    }
+}
+
+#[cfg(test)]
+mod path_canonicalization_tests {
+    use super::*;
+
+    #[test]
+    fn canonicalizes_slashes_and_trailing_slash() {
+        assert_eq!(canonicalize_request_path("/").unwrap(), "/");
+        assert_eq!(canonicalize_request_path("///").unwrap(), "/");
+        assert_eq!(
+            canonicalize_request_path("/v1/chat/completions/").unwrap(),
+            "/v1/chat/completions"
+        );
+        assert_eq!(
+            canonicalize_request_path("//v1///chat//completions///").unwrap(),
+            "/v1/chat/completions"
+        );
+        // Preserves percent-encoded worker URLs containing dots and slashes
+        assert_eq!(
+            canonicalize_request_path("/workers/http%3A%2F%2F127.0.0.1%3A8000/").unwrap(),
+            "/workers/http%3A%2F%2F127.0.0.1%3A8000"
+        );
+    }
+
+    #[test]
+    fn rejects_dot_segments_and_invalid_paths() {
+        for bad in [
+            "",
+            "v1/chat/completions",
+            "/.",
+            "/..",
+            "/v1/./chat/completions",
+            "/v1/../v1/chat/completions",
+            "/v1/%2e/chat",
+            "/v1/%2E%2e/chat",
+            "/v1/.%2e/chat",
+            "/v1/%2e./chat",
+            "/v1\\chat",
+        ] {
+            assert!(
+                canonicalize_request_path(bad).is_err(),
+                "expected `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlist_matches_segment_boundaries_and_fails_closed() {
+        assert!(!is_transparent_proxy_path_allowed("/custom/api", &[]));
+
+        let allowed = vec!["/custom/api/".to_string()];
+        assert!(is_transparent_proxy_path_allowed("/custom/api", &allowed));
+        assert!(is_transparent_proxy_path_allowed("/custom/api/", &allowed));
+        assert!(is_transparent_proxy_path_allowed(
+            "//custom//api/v1/test",
+            &allowed
+        ));
+        assert!(!is_transparent_proxy_path_allowed(
+            "/custom/apiv2",
+            &allowed
+        ));
+        assert!(!is_transparent_proxy_path_allowed(
+            "/internal-canary",
+            &allowed
+        ));
+        assert!(!is_transparent_proxy_path_allowed(
+            "/custom/api/../internal-canary",
+            &allowed
+        ));
+    }
+}
