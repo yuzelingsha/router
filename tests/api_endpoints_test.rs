@@ -2505,3 +2505,227 @@ mod rerank_tests {
         ctx.shutdown().await;
     }
 }
+
+#[cfg(test)]
+mod cors_tests {
+    use super::*;
+    use axum::http::header::{
+        ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS, ACCESS_CONTROL_REQUEST_METHOD,
+        ORIGIN,
+    };
+
+    fn config_with_cors(origins: Vec<&str>) -> RouterConfig {
+        RouterConfig {
+            cors_allowed_origins: origins.into_iter().map(String::from).collect(),
+            ..RouterConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_cors_default_denies_cross_origin_requests() {
+        let ctx = TestContext::new(vec![]).await;
+        let app = ctx.create_app().await;
+
+        // Preflight OPTIONS /workers must not return Access-Control-Allow-Origin
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/workers")
+            .header(ORIGIN, "https://example.invalid")
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(
+            resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "OPTIONS /workers should not emit Access-Control-Allow-Origin by default"
+        );
+
+        // GET /list_workers must not return Access-Control-Allow-Origin
+        let req = Request::builder()
+            .method("GET")
+            .uri("/list_workers")
+            .header(ORIGIN, "https://example.invalid")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(
+            resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "GET /list_workers should not emit Access-Control-Allow-Origin by default"
+        );
+
+        // Non-admin routes must also deny cross-origin requests by default
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .header(ORIGIN, "https://example.invalid")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(
+            resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "GET /v1/models should not emit Access-Control-Allow-Origin by default"
+        );
+
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/chat/completions")
+            .header(ORIGIN, "https://example.invalid")
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert!(
+            resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "OPTIONS /v1/chat/completions should not emit Access-Control-Allow-Origin by default"
+        );
+
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_cors_configured_origin_applies_only_to_non_admin_routes() {
+        let ctx =
+            TestContext::new_with_config(config_with_cors(vec!["https://allowed.example"]), vec![])
+                .await;
+        let app = ctx.create_app().await;
+
+        // Public route allows configured origin
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .header(ORIGIN, "https://allowed.example")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://allowed.example")
+        );
+
+        // Protected route preflight allows configured origin
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/v1/chat/completions")
+            .header(ORIGIN, "https://allowed.example")
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://allowed.example")
+        );
+
+        // Non-admin route rejects unconfigured origin
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .header(ORIGIN, "https://untrusted.example")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        // Admin and worker routes must never emit Access-Control-Allow-Origin even for allowed origins
+        let admin_and_worker_requests = [
+            ("OPTIONS", "/workers"),
+            ("GET", "/workers"),
+            ("GET", "/list_workers"),
+            ("POST", "/add_worker"),
+            ("POST", "/remove_worker"),
+            ("POST", "/flush_cache"),
+            ("GET", "/get_loads"),
+            ("GET", "/scheduling/diagnostics"),
+        ];
+
+        for (method, uri) in admin_and_worker_requests {
+            let mut builder = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(ORIGIN, "https://allowed.example");
+            if method == "OPTIONS" {
+                builder = builder
+                    .header(ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(ACCESS_CONTROL_REQUEST_HEADERS, "content-type");
+            }
+            let req = builder.body(Body::empty()).unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert!(
+                resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+                "{method} {uri} must not emit Access-Control-Allow-Origin"
+            );
+        }
+
+        ctx.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_cors_explicit_wildcard_and_invalid_origins() {
+        // Explicit "*" allows any origin on non-admin routes, still excludes admin/worker routes
+        let ctx = TestContext::new_with_config(config_with_cors(vec!["*"]), vec![]).await;
+        let app = ctx.create_app().await;
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .header(ORIGIN, "https://any-origin.example")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(
+            resp.headers()
+                .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/list_workers")
+            .header(ORIGIN, "https://any-origin.example")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert!(resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        let req = Request::builder()
+            .method("OPTIONS")
+            .uri("/workers")
+            .header(ORIGIN, "https://any-origin.example")
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert!(resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none());
+
+        ctx.shutdown().await;
+
+        // Invalid origin strings must not fall back to wildcard access
+        let ctx =
+            TestContext::new_with_config(config_with_cors(vec!["invalid\norigin", "   "]), vec![])
+                .await;
+        let app = ctx.create_app().await;
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/v1/models")
+            .header(ORIGIN, "https://example.invalid")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert!(
+            resp.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN).is_none(),
+            "Invalid CORS origins must not fall back to wildcard access"
+        );
+
+        ctx.shutdown().await;
+    }
+}

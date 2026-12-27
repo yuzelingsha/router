@@ -515,7 +515,7 @@ class RouterArgs:
             type=str,
             nargs="*",
             default=[],
-            help="CORS allowed origins (e.g., http://localhost:3000 https://example.com)",
+            help="CORS allowed origins (e.g., http://localhost:3000 https://example.com). Omitting disables cross-origin access by default; pass '*' to allow all origins.",
         )
 
     @classmethod

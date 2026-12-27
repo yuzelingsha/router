@@ -794,10 +794,14 @@ pub fn build_app_with_wasm_middleware(
         ));
     }
 
-    let protected_routes = protected_routes.route_layer(axum::middleware::from_fn_with_state(
-        app_state.clone(),
-        middleware::concurrency_limit_middleware,
-    ));
+    let cors_layer = create_cors_layer(cors_allowed_origins);
+
+    let protected_routes = protected_routes
+        .route_layer(axum::middleware::from_fn_with_state(
+            app_state.clone(),
+            middleware::concurrency_limit_middleware,
+        ))
+        .layer(cors_layer.clone());
 
     let public_routes = Router::new()
         .route("/liveness", get(liveness))
@@ -806,7 +810,8 @@ pub fn build_app_with_wasm_middleware(
         .route("/health_generate", get(health_generate))
         .route("/v1/models", get(v1_models))
         .route("/get_model_info", get(get_model_info))
-        .route("/get_server_info", get(get_server_info));
+        .route("/get_server_info", get(get_server_info))
+        .layer(cors_layer);
 
     let admin_routes = Router::new()
         .route("/add_worker", post(add_worker))
@@ -841,9 +846,7 @@ pub fn build_app_with_wasm_middleware(
         base_app
     };
 
-    let base_app = base_app
-        .layer(middleware::RequestIdLayer::new(request_id_headers))
-        .layer(create_cors_layer(cors_allowed_origins));
+    let base_app = base_app.layer(middleware::RequestIdLayer::new(request_id_headers));
 
     // Choose fallback based on transparent proxy mode
     if enable_transparent_proxy {
@@ -1183,19 +1186,39 @@ async fn shutdown_signal() {
 fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLayer {
     use tower_http::cors::Any;
 
-    let cors = if allowed_origins.is_empty() {
-        // Allow all origins if none specified
+    if allowed_origins.is_empty() {
+        // Deny cross-origin requests by default when no origins are configured
+        return tower_http::cors::CorsLayer::new();
+    }
+
+    let cors = if allowed_origins.iter().any(|origin| origin == "*") {
+        // Explicit wildcard opt-in
         tower_http::cors::CorsLayer::new()
             .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any)
-            .expose_headers(Any)
+            .allow_methods([http::Method::GET, http::Method::POST, http::Method::OPTIONS])
+            .allow_headers([http::header::CONTENT_TYPE, http::header::AUTHORIZATION])
+            .expose_headers([http::header::HeaderName::from_static("x-request-id")])
     } else {
         // Restrict to specific origins
         let origins: Vec<http::HeaderValue> = allowed_origins
             .into_iter()
-            .filter_map(|origin| origin.parse().ok())
+            .filter_map(|origin| match origin.parse::<http::HeaderValue>() {
+                Ok(value) if !origin.trim().is_empty() => Some(value),
+                Ok(_) => {
+                    warn!("Ignoring empty CORS allowed origin");
+                    None
+                }
+                Err(err) => {
+                    warn!("Ignoring invalid CORS allowed origin '{}': {}", origin, err);
+                    None
+                }
+            })
             .collect();
+
+        if origins.is_empty() {
+            warn!("No valid CORS allowed origins configured; denying cross-origin requests");
+            return tower_http::cors::CorsLayer::new();
+        }
 
         tower_http::cors::CorsLayer::new()
             .allow_origin(origins)

@@ -284,7 +284,7 @@ struct CliArgs {
     #[arg(long, default_value_t = 32768)]
     max_concurrent_requests: usize,
 
-    /// CORS allowed origins
+    /// CORS allowed origins (omitting disables cross-origin access by default; pass "*" to allow all origins)
     #[arg(long, num_args = 0..)]
     cors_allowed_origins: Vec<String>,
 
