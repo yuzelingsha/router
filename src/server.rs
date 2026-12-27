@@ -26,17 +26,162 @@ use axum::{
     routing::{delete, get, post},
     serve, Json, Router,
 };
+use lru::LruCache;
+use parking_lot::Mutex;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    num::NonZeroUsize,
     sync::atomic::{AtomicBool, Ordering},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, signal, spawn, sync::RwLock};
+use tokio::{net::TcpListener, signal, spawn};
 use tracing::{error, info, warn, Level};
+
+pub const DEFAULT_API_KEY_CACHE_CAPACITY: usize = 10_000;
+pub const DEFAULT_API_KEY_NEGATIVE_CACHE_CAPACITY: usize = 64;
+pub const DEFAULT_API_KEY_CACHE_TTL: Duration = Duration::from_secs(60);
+pub const DEFAULT_API_KEY_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug)]
+struct ApiKeyCacheEntry {
+    valid: bool,
+    expires_at: Instant,
+}
+
+struct ApiKeyCacheState {
+    positive: Option<LruCache<[u8; 32], ApiKeyCacheEntry>>,
+    negative: Option<LruCache<[u8; 32], ApiKeyCacheEntry>>,
+}
+
+/// Bounded, TTL-enforcing LRU cache for API key validation results.
+///
+/// Tokens are hashed with SHA-256 before lookup or insertion so raw credentials
+/// are never retained in memory. Positive (valid) and negative (invalid) results
+/// are stored in separate bounded LRU tiers so an unauthenticated flood of
+/// distinct invalid tokens cannot evict active valid keys or exhaust memory.
+pub struct ApiKeyCache {
+    state: Mutex<ApiKeyCacheState>,
+    positive_ttl: Duration,
+    negative_ttl: Duration,
+}
+
+impl Default for ApiKeyCache {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_API_KEY_CACHE_CAPACITY,
+            DEFAULT_API_KEY_CACHE_TTL,
+            DEFAULT_API_KEY_NEGATIVE_CACHE_CAPACITY,
+            DEFAULT_API_KEY_NEGATIVE_CACHE_TTL,
+        )
+    }
+}
+
+impl ApiKeyCache {
+    pub fn new(
+        positive_capacity: usize,
+        positive_ttl: Duration,
+        negative_capacity: usize,
+        negative_ttl: Duration,
+    ) -> Self {
+        let positive = NonZeroUsize::new(positive_capacity).map(LruCache::sparse);
+        let negative = NonZeroUsize::new(negative_capacity).map(LruCache::sparse);
+        Self {
+            state: Mutex::new(ApiKeyCacheState { positive, negative }),
+            positive_ttl,
+            negative_ttl,
+        }
+    }
+
+    fn hash_token(token: &str) -> [u8; 32] {
+        Sha256::digest(token.as_bytes()).into()
+    }
+
+    pub fn get(&self, token: &str) -> Option<bool> {
+        self.get_at(token, Instant::now())
+    }
+
+    fn get_at(&self, token: &str, now: Instant) -> Option<bool> {
+        let key = Self::hash_token(token);
+        let mut state = self.state.lock();
+
+        if let Some(positive) = state.positive.as_mut() {
+            if let Some(entry) = positive.get(&key).copied() {
+                if now < entry.expires_at {
+                    return Some(entry.valid);
+                }
+                positive.pop(&key);
+            }
+        }
+
+        if let Some(negative) = state.negative.as_mut() {
+            if let Some(entry) = negative.get(&key).copied() {
+                if now < entry.expires_at {
+                    return Some(entry.valid);
+                }
+                negative.pop(&key);
+            }
+        }
+
+        None
+    }
+
+    pub fn insert(&self, token: &str, valid: bool) {
+        self.insert_at(token, valid, Instant::now());
+    }
+
+    fn insert_at(&self, token: &str, valid: bool, now: Instant) {
+        let key = Self::hash_token(token);
+        let mut state = self.state.lock();
+
+        if valid {
+            if let Some(negative) = state.negative.as_mut() {
+                negative.pop(&key);
+            }
+            if !self.positive_ttl.is_zero() {
+                if let (Some(positive), Some(expires_at)) =
+                    (state.positive.as_mut(), now.checked_add(self.positive_ttl))
+                {
+                    positive.put(
+                        key,
+                        ApiKeyCacheEntry {
+                            valid: true,
+                            expires_at,
+                        },
+                    );
+                }
+            }
+        } else {
+            if let Some(positive) = state.positive.as_mut() {
+                positive.pop(&key);
+            }
+            if !self.negative_ttl.is_zero() {
+                if let (Some(negative), Some(expires_at)) =
+                    (state.negative.as_mut(), now.checked_add(self.negative_ttl))
+                {
+                    negative.put(
+                        key,
+                        ApiKeyCacheEntry {
+                            valid: false,
+                            expires_at,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    pub fn positive_len(&self) -> usize {
+        self.state.lock().positive.as_ref().map_or(0, LruCache::len)
+    }
+
+    pub fn negative_len(&self) -> usize {
+        self.state.lock().negative.as_ref().map_or(0, LruCache::len)
+    }
+}
 
 #[derive(Clone)]
 pub struct AppContext {
@@ -47,7 +192,7 @@ pub struct AppContext {
     pub policy_registry: Arc<PolicyRegistry>,
     pub router_manager: Option<Arc<RouterManager>>,
     pub response_storage: SharedResponseStorage,
-    pub api_key_cache: Arc<RwLock<HashMap<String, bool>>>,
+    pub api_key_cache: Arc<ApiKeyCache>,
     pub api_key_validation_urls: Arc<Vec<String>>,
 }
 
@@ -81,7 +226,7 @@ impl AppContext {
             policy_registry,
             router_manager,
             response_storage,
-            api_key_cache: Arc::new(RwLock::new(HashMap::new())),
+            api_key_cache: Arc::new(ApiKeyCache::default()),
             api_key_validation_urls: Arc::new(api_key_validation_urls),
         })
     }
@@ -418,7 +563,7 @@ async fn authorize_request(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())?;
 
-    if let Some(valid) = state.context.api_key_cache.read().await.get(token).copied() {
+    if let Some(valid) = state.context.api_key_cache.get(token) {
         if valid {
             return Ok(());
         }
@@ -426,6 +571,7 @@ async fn authorize_request(
     }
 
     let mut validated = false;
+    let mut had_transient_error = false;
     for url in validation_urls {
         match state
             .context
@@ -439,25 +585,33 @@ async fn authorize_request(
                 validated = true;
                 break;
             }
+            Ok(response)
+                if response.status().is_server_error()
+                    || response.status() == StatusCode::TOO_MANY_REQUESTS =>
+            {
+                warn!(
+                    "Transient validation error from {url}: status {}",
+                    response.status()
+                );
+                had_transient_error = true;
+            }
             Ok(_) => {
                 continue;
             }
             Err(err) => {
                 warn!("Failed to validate API key against {url}: {err}");
+                had_transient_error = true;
             }
         }
     }
 
-    state
-        .context
-        .api_key_cache
-        .write()
-        .await
-        .insert(token.to_string(), validated);
-
     if validated {
+        state.context.api_key_cache.insert(token, true);
         Ok(())
     } else {
+        if !had_transient_error {
+            state.context.api_key_cache.insert(token, false);
+        }
         Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())
     }
 }
@@ -1205,4 +1359,336 @@ fn create_cors_layer(allowed_origins: Vec<String>) -> tower_http::cors::CorsLaye
     };
 
     cors.max_age(Duration::from_secs(3600))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
+    use std::sync::atomic::AtomicUsize;
+
+    async fn build_test_state(
+        validation_urls: Vec<String>,
+        api_key_cache: ApiKeyCache,
+    ) -> Arc<AppState> {
+        let router_config = RouterConfig {
+            worker_startup_timeout_secs: 1,
+            api_key_validation_urls: validation_urls.clone(),
+            ..Default::default()
+        };
+        let mut context = AppContext::new(router_config, Client::new(), 100, None, validation_urls)
+            .expect("create AppContext");
+        context.api_key_cache = Arc::new(api_key_cache);
+        let context = Arc::new(context);
+        let router = crate::routers::http::router::Router::new(vec![], &context)
+            .await
+            .expect("create test router");
+        Arc::new(AppState {
+            router: Arc::new(router),
+            context,
+            concurrency_queue_tx: None,
+            router_manager: None,
+        })
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("valid header"),
+        );
+        headers
+    }
+
+    #[test]
+    fn test_api_key_cache_positive_ttl_expiry() {
+        let cache = ApiKeyCache::new(16, Duration::from_secs(60), 8, Duration::from_secs(5));
+        let t0 = Instant::now();
+
+        cache.insert_at("secret-key", true, t0);
+        assert_eq!(cache.positive_len(), 1);
+        assert_eq!(
+            cache.get_at("secret-key", t0 + Duration::from_secs(59)),
+            Some(true)
+        );
+        assert_eq!(
+            cache.get_at("secret-key", t0 + Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(cache.positive_len(), 0);
+    }
+
+    #[test]
+    fn test_api_key_cache_negative_capacity_and_positive_isolation() {
+        let cache = ApiKeyCache::new(2, Duration::from_secs(60), 4, Duration::from_secs(5));
+        let t0 = Instant::now();
+
+        cache.insert_at("active-valid-key", true, t0);
+        for i in 0..100 {
+            cache.insert_at(&format!("invalid-token-{i}"), false, t0);
+        }
+
+        assert_eq!(cache.negative_len(), 4);
+        assert_eq!(cache.positive_len(), 1);
+        assert_eq!(cache.get_at("active-valid-key", t0), Some(true));
+        assert_eq!(cache.get_at("invalid-token-0", t0), None);
+        assert_eq!(cache.get_at("invalid-token-99", t0), Some(false));
+        assert_eq!(
+            cache.get_at("invalid-token-99", t0 + Duration::from_secs(5)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_api_key_cache_reinsert_clears_opposite_tier() {
+        let cache = ApiKeyCache::new(8, Duration::from_secs(60), 8, Duration::from_secs(5));
+        let t0 = Instant::now();
+
+        cache.insert_at("rotating-key", true, t0);
+        assert_eq!(cache.positive_len(), 1);
+        assert_eq!(cache.negative_len(), 0);
+
+        cache.insert_at("rotating-key", false, t0);
+        assert_eq!(cache.positive_len(), 0);
+        assert_eq!(cache.negative_len(), 1);
+        assert_eq!(cache.get_at("rotating-key", t0), Some(false));
+
+        cache.insert_at("rotating-key", true, t0);
+        assert_eq!(cache.positive_len(), 1);
+        assert_eq!(cache.negative_len(), 0);
+        assert_eq!(cache.get_at("rotating-key", t0), Some(true));
+    }
+
+    #[test]
+    fn test_api_key_cache_zero_capacity_or_ttl_disables_tier() {
+        let cache_zero_cap =
+            ApiKeyCache::new(4, Duration::from_secs(60), 0, Duration::from_secs(5));
+        cache_zero_cap.insert("bad-key", false);
+        assert_eq!(cache_zero_cap.negative_len(), 0);
+        assert_eq!(cache_zero_cap.get("bad-key"), None);
+
+        let cache_zero_ttl = ApiKeyCache::new(4, Duration::ZERO, 4, Duration::ZERO);
+        cache_zero_ttl.insert("good-key", true);
+        cache_zero_ttl.insert("bad-key", false);
+        assert_eq!(cache_zero_ttl.positive_len(), 0);
+        assert_eq!(cache_zero_ttl.negative_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_authorize_request_positive_ttl_expiry_after_revocation() {
+        let key_active = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new().route(
+            "/validate",
+            get({
+                let key_active = key_active.clone();
+                let calls = calls.clone();
+                move |headers: HeaderMap| {
+                    let key_active = key_active.clone();
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let is_expected = headers
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("Bearer MARKER_TEST_KEY");
+                        if is_expected && key_active.load(Ordering::SeqCst) {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = serve(listener, app).await;
+        });
+
+        let state = build_test_state(
+            vec![format!("http://{addr}/validate")],
+            ApiKeyCache::new(
+                16,
+                Duration::from_millis(120),
+                8,
+                Duration::from_millis(120),
+            ),
+        )
+        .await;
+        let headers = bearer_headers("MARKER_TEST_KEY");
+
+        // Initial validation hits validator and caches positive result.
+        assert!(authorize_request(&state, &headers).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Cached within TTL.
+        assert!(authorize_request(&state, &headers).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Revoke key and wait for TTL to expire.
+        key_active.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(160)).await;
+
+        let err = authorize_request(&state, &headers)
+            .await
+            .expect_err("revoked key must be rejected after TTL expiry");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_authorize_request_invalid_token_flood_bounded_and_isolated() {
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new().route(
+            "/validate",
+            get({
+                let calls = calls.clone();
+                move |headers: HeaderMap| {
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let is_valid = headers
+                            .get(http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            == Some("Bearer VALID_ACTIVE_KEY");
+                        if is_valid {
+                            StatusCode::OK
+                        } else {
+                            StatusCode::UNAUTHORIZED
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = serve(listener, app).await;
+        });
+
+        let state = build_test_state(
+            vec![format!("http://{addr}/validate")],
+            ApiKeyCache::new(8, Duration::from_secs(60), 8, Duration::from_secs(60)),
+        )
+        .await;
+
+        // Prime positive cache with a valid key.
+        let valid_headers = bearer_headers("VALID_ACTIVE_KEY");
+        assert!(authorize_request(&state, &valid_headers).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Flood with 25 distinct invalid tokens (> negative capacity of 8).
+        for i in 0..25 {
+            let headers = bearer_headers(&format!("MARKER_TEST_INVALID_{i}"));
+            let err = authorize_request(&state, &headers)
+                .await
+                .expect_err("invalid token must fail");
+            assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(state.context.api_key_cache.negative_len(), 8);
+        assert_eq!(calls.load(Ordering::SeqCst), 26);
+
+        // Active valid key must still be cached (not evicted by invalid flood).
+        assert!(authorize_request(&state, &valid_headers).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 26);
+
+        // Replaying evicted invalid tokens must re-hit the validator.
+        let before_replay = calls.load(Ordering::SeqCst);
+        for i in 0..25 {
+            let headers = bearer_headers(&format!("MARKER_TEST_INVALID_{i}"));
+            let err = authorize_request(&state, &headers)
+                .await
+                .expect_err("replayed invalid token must fail");
+            assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(calls.load(Ordering::SeqCst) > before_replay);
+        assert_eq!(state.context.api_key_cache.negative_len(), 8);
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_authorize_request_transient_validator_errors_not_cached() {
+        let outage = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        let app = Router::new().route(
+            "/validate",
+            get({
+                let outage = outage.clone();
+                let calls = calls.clone();
+                move || {
+                    let outage = outage.clone();
+                    let calls = calls.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if outage.load(Ordering::SeqCst) {
+                            StatusCode::INTERNAL_SERVER_ERROR
+                        } else {
+                            StatusCode::OK
+                        }
+                    }
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_handle = tokio::spawn(async move {
+            let _ = serve(listener, app).await;
+        });
+
+        let state = build_test_state(
+            vec![format!("http://{addr}/validate")],
+            ApiKeyCache::new(8, Duration::from_secs(60), 8, Duration::from_secs(60)),
+        )
+        .await;
+        let headers = bearer_headers("RECOVERING_KEY");
+
+        // HTTP 500 must fail closed with 401 and must NOT cache a negative entry.
+        let err = authorize_request(&state, &headers)
+            .await
+            .expect_err("500 outage must fail closed");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(state.context.api_key_cache.negative_len(), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Once validator recovers, the immediate next request must succeed.
+        outage.store(false, Ordering::SeqCst);
+        assert!(authorize_request(&state, &headers).await.is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(state.context.api_key_cache.positive_len(), 1);
+
+        server_handle.abort();
+
+        // Connection-refused transport error must also fail closed without caching.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let closed_addr = closed_listener.local_addr().expect("local_addr");
+        drop(closed_listener);
+
+        let unreachable_state = build_test_state(
+            vec![format!("http://{closed_addr}/validate")],
+            ApiKeyCache::new(8, Duration::from_secs(60), 8, Duration::from_secs(60)),
+        )
+        .await;
+        let err = authorize_request(&unreachable_state, &bearer_headers("TRANSPORT_ERR_KEY"))
+            .await
+            .expect_err("transport error must fail closed");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(unreachable_state.context.api_key_cache.negative_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_authorize_request_allows_unauthenticated_when_no_validation_urls() {
+        let state = build_test_state(vec![], ApiKeyCache::default()).await;
+        assert!(authorize_request(&state, &HeaderMap::new()).await.is_ok());
+    }
 }
