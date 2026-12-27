@@ -62,6 +62,7 @@ impl TestContext {
             enable_profiling: false,
             profile_timeout_secs: 30,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            vllm_discovery: vllm_router_rs::config::VllmDiscoveryConfig::default(),
             program_scheduling: None,
         };
 
@@ -1606,6 +1607,7 @@ mod error_tests {
             enable_profiling: false,
             profile_timeout_secs: 30,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            vllm_discovery: vllm_router_rs::config::VllmDiscoveryConfig::default(),
             program_scheduling: None,
         };
 
@@ -1969,6 +1971,7 @@ mod pd_mode_tests {
             enable_profiling: false,
             profile_timeout_secs: 30,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            vllm_discovery: vllm_router_rs::config::VllmDiscoveryConfig::default(),
             program_scheduling: None,
         };
 
@@ -2135,6 +2138,7 @@ mod request_id_tests {
             enable_profiling: false,
             profile_timeout_secs: 30,
             kv_connector: vllm_router_rs::config::KvConnector::Nixl,
+            vllm_discovery: vllm_router_rs::config::VllmDiscoveryConfig::default(),
             program_scheduling: None,
         };
 

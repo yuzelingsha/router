@@ -85,6 +85,9 @@ pub struct RouterConfig {
     /// KV connector type for PD disaggregation
     #[serde(default)]
     pub kv_connector: KvConnector,
+    /// Security and policy settings for vLLM ZMQ service discovery
+    #[serde(default)]
+    pub vllm_discovery: VllmDiscoveryConfig,
     /// Optional Program-level admission and continuity scheduling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_scheduling: Option<ProgramSchedulingConfig>,
@@ -549,6 +552,72 @@ pub enum KvConnector {
     MoriIO,
 }
 
+/// MoRI-IO transfer mode, either configured statically or determined from the
+/// first authenticated instance registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum MoriIOTransferMode {
+    #[value(name = "read", alias = "READ")]
+    Read,
+    #[value(name = "write", alias = "WRITE")]
+    Write,
+}
+
+fn default_vllm_discovery_replay_window_secs() -> u64 {
+    60
+}
+
+/// Security and policy settings for vLLM ZMQ service discovery.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VllmDiscoveryConfig {
+    /// Shared secret for HMAC-SHA256 authentication of ZMQ registration envelopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_secret: Option<String>,
+    /// Maximum allowed clock skew / replay window in seconds for signed registrations.
+    #[serde(default = "default_vllm_discovery_replay_window_secs")]
+    pub replay_window_secs: u64,
+    /// Allowlist of permitted worker CIDRs (e.g., "10.0.0.0/8", "fd00::/8"),
+    /// IP addresses, or exact hostnames. If empty, all non-link-local/non-metadata
+    /// hosts are permitted.
+    #[serde(default)]
+    pub allowed_workers: Vec<String>,
+    /// Explicitly allow binding `--vllm-discovery-address` to a non-loopback address
+    /// without authentication configured (for migration/testing only).
+    #[serde(default)]
+    pub allow_insecure: bool,
+    /// Optional static MoRI-IO transfer mode so external registrations cannot
+    /// permanently lock an unexpected transfer mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moriio_transfer_mode: Option<MoriIOTransferMode>,
+}
+
+impl std::fmt::Debug for VllmDiscoveryConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VllmDiscoveryConfig")
+            .field(
+                "auth_secret",
+                &self.auth_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("replay_window_secs", &self.replay_window_secs)
+            .field("allowed_workers", &self.allowed_workers)
+            .field("allow_insecure", &self.allow_insecure)
+            .field("moriio_transfer_mode", &self.moriio_transfer_mode)
+            .finish()
+    }
+}
+
+impl Default for VllmDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            auth_secret: None,
+            replay_window_secs: default_vllm_discovery_replay_window_secs(),
+            allowed_workers: Vec::new(),
+            allow_insecure: false,
+            moriio_transfer_mode: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(tag = "type")]
 pub enum ConnectionMode {
@@ -908,6 +977,7 @@ impl Default for RouterConfig {
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
+            vllm_discovery: VllmDiscoveryConfig::default(),
             program_scheduling: None,
         }
     }
@@ -1625,6 +1695,7 @@ mod tests {
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
+            vllm_discovery: VllmDiscoveryConfig::default(),
             program_scheduling: None,
         };
 
@@ -1692,6 +1763,7 @@ mod tests {
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
+            vllm_discovery: VllmDiscoveryConfig::default(),
             program_scheduling: None,
         };
 
@@ -1755,6 +1827,7 @@ mod tests {
             enable_profiling: false,
             profile_timeout_secs: default_profile_timeout_secs(),
             kv_connector: KvConnector::default(),
+            vllm_discovery: VllmDiscoveryConfig::default(),
             program_scheduling: None,
         };
 

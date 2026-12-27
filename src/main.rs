@@ -2,8 +2,9 @@ use clap::{ArgAction, Parser, ValueEnum};
 use std::collections::HashMap;
 use vllm_router_rs::config::{
     CircuitBreakerConfig, ConfigError, ConfigResult, ConnectionMode, DiscoveryConfig,
-    HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, PolicyConfig,
-    ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
+    HealthCheckConfig, HistoryBackend, KvConnector, MetricsConfig, MoriIOTransferMode,
+    PolicyConfig, ProgramSchedulingConfig, RetryConfig, RouterConfig, RoutingMode, TraceConfig,
+    VllmDiscoveryConfig,
 };
 use vllm_router_rs::metrics::PrometheusConfig;
 use vllm_router_rs::server::{self, ServerConfig};
@@ -95,7 +96,9 @@ Examples:
 
   # vLLM PD mode with pure service discovery (workers register themselves)
   vllm-router --vllm-pd-disaggregation \
-    --vllm-discovery-address 0.0.0.0:30001 \
+    --vllm-discovery-address 127.0.0.1:30001 \
+    --vllm-discovery-auth-secret "$VLLM_DISCOVERY_AUTH_SECRET" \
+    --vllm-discovery-allowed-workers 10.0.0.0/8 \
     --policy consistent_hash
 
   # Note: In vLLM mode, prefill/decode workers automatically register their
@@ -134,10 +137,34 @@ struct CliArgs {
     #[arg(long, default_value_t = false)]
     vllm_pd_disaggregation: bool,
 
-    /// ZMQ service discovery address for vLLM P2P NCCL coordination (e.g., "0.0.0.0:30001")
+    /// ZMQ service discovery address for vLLM P2P NCCL coordination (e.g., "127.0.0.1:30001")
     /// Required for --vllm-pd-disaggregation mode. Workers register their HTTP and ZMQ addresses here.
     #[arg(long)]
     vllm_discovery_address: Option<String>,
+
+    /// Shared secret for HMAC-SHA256 authentication of vLLM ZMQ discovery registrations.
+    /// Falls back to the VLLM_DISCOVERY_AUTH_SECRET environment variable if omitted.
+    #[arg(long)]
+    vllm_discovery_auth_secret: Option<String>,
+
+    /// Maximum allowed clock skew / replay window in seconds for signed vLLM discovery registrations
+    #[arg(long, default_value_t = 60)]
+    vllm_discovery_replay_window_secs: u64,
+
+    /// Allowlist of permitted worker CIDRs (e.g., "10.0.0.0/8"), IP addresses, or hostnames
+    /// for vLLM ZMQ service discovery
+    #[arg(long, num_args = 1.., action = ArgAction::Append)]
+    vllm_discovery_allowed_workers: Vec<String>,
+
+    /// Explicitly allow binding --vllm-discovery-address to a non-loopback address without
+    /// authentication configured (insecure; for migration or isolated testing only)
+    #[arg(long, default_value_t = false)]
+    vllm_discovery_allow_insecure: bool,
+
+    /// Static MoRI-IO transfer mode ("read" or "write") so external registrations cannot
+    /// lock an unexpected transfer mode
+    #[arg(long, value_enum)]
+    moriio_transfer_mode: Option<MoriIOTransferMode>,
 
     /// Decode server URL (can be specified multiple times)
     #[arg(long, action = ArgAction::Append)]
@@ -532,6 +559,19 @@ impl CliArgs {
             Vec::new()
         };
 
+        let vllm_discovery_auth_secret = self
+            .vllm_discovery_auth_secret
+            .clone()
+            .or_else(|| std::env::var("VLLM_DISCOVERY_AUTH_SECRET").ok());
+
+        let vllm_discovery = VllmDiscoveryConfig {
+            auth_secret: vllm_discovery_auth_secret,
+            replay_window_secs: self.vllm_discovery_replay_window_secs,
+            allowed_workers: self.vllm_discovery_allowed_workers.clone(),
+            allow_insecure: self.vllm_discovery_allow_insecure,
+            moriio_transfer_mode: self.moriio_transfer_mode,
+        };
+
         let program_scheduling = ProgramSchedulingConfig::resolve(
             self.enable_program_scheduling,
             self.program_scheduling_config_json.as_deref(),
@@ -595,6 +635,7 @@ impl CliArgs {
             enable_profiling: self.profile,
             profile_timeout_secs: 10, // Default profiling timeout
             kv_connector: self.kv_connector,
+            vllm_discovery,
             program_scheduling,
         })
     }
@@ -842,5 +883,55 @@ mod tests {
 
         assert_eq!(prefill, vec![("http://prefill:8000".to_string(), None)]);
         assert_eq!(other, ["vllm-router", "65536"]);
+    }
+
+    #[test]
+    fn parses_vllm_discovery_security_options() {
+        let args = CliArgs::try_parse_from([
+            "vllm-router",
+            "--vllm-pd-disaggregation",
+            "--vllm-discovery-address",
+            "0.0.0.0:30001",
+            "--vllm-discovery-auth-secret",
+            "top-secret",
+            "--vllm-discovery-replay-window-secs",
+            "30",
+            "--vllm-discovery-allowed-workers",
+            "10.0.0.0/8",
+            "fd00::/8",
+            "--vllm-discovery-allowed-workers",
+            "worker-1.internal",
+            "--moriio-transfer-mode",
+            "write",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            args.vllm_discovery_auth_secret.as_deref(),
+            Some("top-secret")
+        );
+        assert_eq!(args.vllm_discovery_replay_window_secs, 30);
+        assert_eq!(
+            args.vllm_discovery_allowed_workers,
+            vec!["10.0.0.0/8", "fd00::/8", "worker-1.internal"]
+        );
+        assert!(!args.vllm_discovery_allow_insecure);
+        assert_eq!(args.moriio_transfer_mode, Some(MoriIOTransferMode::Write));
+
+        let config = args.to_router_config(vec![]).unwrap();
+        assert_eq!(
+            config.vllm_discovery.auth_secret.as_deref(),
+            Some("top-secret")
+        );
+        assert_eq!(config.vllm_discovery.replay_window_secs, 30);
+        assert_eq!(
+            config.vllm_discovery.allowed_workers,
+            vec!["10.0.0.0/8", "fd00::/8", "worker-1.internal"]
+        );
+        assert_eq!(
+            config.vllm_discovery.moriio_transfer_mode,
+            Some(MoriIOTransferMode::Write)
+        );
+        assert!(config.validate().is_ok());
     }
 }

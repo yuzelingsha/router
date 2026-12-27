@@ -33,6 +33,7 @@ impl ConfigValidator {
         }
 
         Self::validate_compatibility(config)?;
+        Self::validate_vllm_discovery(config)?;
 
         // Validate effective retry/CB configs (respect disable flags)
         let retry_cfg = config.effective_retry_config();
@@ -627,6 +628,70 @@ impl ConfigValidator {
         Ok(())
     }
 
+    /// Validate vLLM ZMQ service discovery security settings (bind address, authentication,
+    /// replay window, and worker allowlist).
+    fn validate_vllm_discovery(config: &RouterConfig) -> ConfigResult<()> {
+        let discovery_addr = match &config.mode {
+            RoutingMode::VllmPrefillDecode {
+                discovery_address: Some(addr),
+                ..
+            } => addr,
+            _ => return Ok(()),
+        };
+
+        let is_loopback =
+            crate::routers::http::vllm_service_discovery::is_loopback_bind_address(discovery_addr)
+                .map_err(|reason| ConfigError::InvalidValue {
+                    field: "vllm_discovery_address".to_string(),
+                    value: discovery_addr.clone(),
+                    reason,
+                })?;
+
+        let vllm_disc = &config.vllm_discovery;
+
+        if let Some(ref secret) = vllm_disc.auth_secret {
+            if secret.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    field: "vllm_discovery.auth_secret".to_string(),
+                    value: "[REDACTED]".to_string(),
+                    reason: "Discovery auth secret cannot be empty or whitespace".to_string(),
+                });
+            }
+        }
+
+        if vllm_disc.replay_window_secs == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: "vllm_discovery.replay_window_secs".to_string(),
+                value: "0".to_string(),
+                reason: "Replay window must be greater than 0 seconds".to_string(),
+            });
+        }
+
+        for entry in &vllm_disc.allowed_workers {
+            crate::routers::http::vllm_service_discovery::parse_allowed_worker_entry(entry)
+                .map_err(|reason| ConfigError::InvalidValue {
+                    field: "vllm_discovery.allowed_workers".to_string(),
+                    value: entry.clone(),
+                    reason,
+                })?;
+        }
+
+        if !is_loopback && vllm_disc.auth_secret.is_none() && !vllm_disc.allow_insecure {
+            return Err(ConfigError::IncompatibleConfig {
+                reason: format!(
+                    "Binding --vllm-discovery-address to non-loopback address '{}' without \
+                     discovery authentication is not allowed. Configure \
+                     --vllm-discovery-auth-secret (or VLLM_DISCOVERY_AUTH_SECRET), bind to a \
+                     loopback address (e.g., 127.0.0.1:30001), or pass \
+                     --vllm-discovery-allow-insecure to override.",
+                    discovery_addr
+                ),
+            });
+        }
+
+        Ok(())
+    }
+
     /// Mixed `http://` + `grpc://` is rejected, not a silent fallback.
     ///
     /// Today gRPC chat is `token_ids` only and HTTP chat is text-only reverse
@@ -1083,8 +1148,87 @@ mod tests {
             PolicyConfig::Random,
         );
         config.kv_connector = KvConnector::MoriIO;
+        config.vllm_discovery.auth_secret = Some("shared-test-secret".to_string());
 
         let result = ConfigValidator::validate(&config);
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_vllm_discovery_non_loopback_requires_auth_or_override() {
+        let config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("0.0.0.0:30001".to_string()),
+            },
+            PolicyConfig::Random,
+        );
+        let err = ConfigValidator::validate(&config).unwrap_err();
+        assert!(err.to_string().contains("non-loopback"));
+
+        // Explicit insecure override permits startup
+        let mut insecure_cfg = config.clone();
+        insecure_cfg.vllm_discovery.allow_insecure = true;
+        assert!(ConfigValidator::validate(&insecure_cfg).is_ok());
+
+        // Loopback without auth is permitted for local development
+        let loopback_cfg = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("127.0.0.1:30001".to_string()),
+            },
+            PolicyConfig::Random,
+        );
+        assert!(ConfigValidator::validate(&loopback_cfg).is_ok());
+
+        // IPv6 loopback without auth is also permitted
+        let loopback_v6_cfg = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("[::1]:30001".to_string()),
+            },
+            PolicyConfig::Random,
+        );
+        assert!(ConfigValidator::validate(&loopback_v6_cfg).is_ok());
+    }
+
+    #[test]
+    fn test_vllm_discovery_validates_allowlist_and_secret() {
+        let mut config = RouterConfig::new(
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls: vec![],
+                decode_urls: vec![],
+                prefill_policy: None,
+                decode_policy: None,
+                discovery_address: Some("0.0.0.0:30001".to_string()),
+            },
+            PolicyConfig::Random,
+        );
+        config.vllm_discovery.auth_secret = Some("   ".to_string());
+        assert!(ConfigValidator::validate(&config).is_err());
+
+        config.vllm_discovery.auth_secret = Some("valid-secret".to_string());
+        config.vllm_discovery.replay_window_secs = 0;
+        assert!(ConfigValidator::validate(&config).is_err());
+
+        config.vllm_discovery.replay_window_secs = 60;
+        config.vllm_discovery.allowed_workers = vec!["10.0.0.0/99".to_string()];
+        assert!(ConfigValidator::validate(&config).is_err());
+
+        config.vllm_discovery.allowed_workers = vec![
+            "10.0.0.0/8".to_string(),
+            "fd00::/8".to_string(),
+            "worker-1.internal".to_string(),
+        ];
+        assert!(ConfigValidator::validate(&config).is_ok());
     }
 }

@@ -1889,7 +1889,9 @@ impl VllmPDRouter {
             let pd_router = PdRouterBase::new(vec![], vec![], ctx).await?;
 
             // Initialize service discovery
-            let mut service_registry = ServiceRegistry::new();
+            let mut service_registry =
+                ServiceRegistry::with_config(ctx.router_config.vllm_discovery.clone())
+                    .map_err(|e| format!("Invalid vLLM discovery config: {}", e))?;
 
             info!("Starting vLLM service discovery on {}", addr);
             service_registry

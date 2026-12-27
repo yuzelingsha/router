@@ -247,6 +247,7 @@ impl Router {
                     });
                 }
             },
+            vllm_discovery: config::VllmDiscoveryConfig::default(),
             program_scheduling: config::ProgramSchedulingConfig::resolve(
                 self.enable_program_scheduling,
                 self.program_scheduling_config_json.as_deref(),
