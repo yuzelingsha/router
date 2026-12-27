@@ -18,7 +18,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
 };
-use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,6 +49,28 @@ impl<'a> PrefillRequestOverlay<'a> {
     }
 }
 
+#[derive(Serialize)]
+struct DefaultPrefillSamplingParams {
+    max_tokens: u64,
+    min_tokens: u64,
+}
+
+#[derive(Serialize)]
+struct NullSamplingParamsOverride {
+    max_tokens: u64,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum OverrideValue<'a> {
+    Borrowed(&'a Value),
+    U64(u64),
+    Bool(bool),
+    SamplingParams(SamplingParamsOverlay<'a>),
+    DefaultSamplingParams(DefaultPrefillSamplingParams),
+    NullSamplingParams(NullSamplingParamsOverride),
+}
+
 struct SamplingParamsOverlay<'a>(&'a serde_json::Map<String, Value>);
 
 impl Serialize for SamplingParamsOverlay<'_> {
@@ -56,46 +78,19 @@ impl Serialize for SamplingParamsOverlay<'_> {
     where
         S: Serializer,
     {
-        let mut map = serializer.serialize_map(None)?;
-        for (k, v) in self.0 {
-            if k == "max_tokens" {
-                continue;
-            }
-            if k == "min_tokens" && v.as_u64().is_some_and(|n| n > 1) {
-                map.serialize_entry("min_tokens", &1u64)?;
-            } else {
-                map.serialize_entry(k, v)?;
-            }
-        }
-        map.serialize_entry("max_tokens", &1u64)?;
-        map.end()
-    }
-}
-
-struct DefaultPrefillSamplingParams;
-
-impl Serialize for DefaultPrefillSamplingParams {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("max_tokens", &1u64)?;
-        map.serialize_entry("min_tokens", &1u64)?;
-        map.end()
-    }
-}
-
-struct NullSamplingParamsOverride;
-
-impl Serialize for NullSamplingParamsOverride {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut map = serializer.serialize_map(Some(1))?;
-        map.serialize_entry("max_tokens", &1u64)?;
-        map.end()
+        let entries = self
+            .0
+            .iter()
+            .filter(|(k, _)| k.as_str() != "max_tokens")
+            .map(|(k, v)| {
+                if k == "min_tokens" && v.as_u64().is_some_and(|n| n > 1) {
+                    ("min_tokens", OverrideValue::U64(1))
+                } else {
+                    (k.as_str(), OverrideValue::Borrowed(v))
+                }
+            })
+            .chain(std::iter::once(("max_tokens", OverrideValue::U64(1))));
+        serializer.collect_map(entries)
     }
 }
 
@@ -111,54 +106,50 @@ impl Serialize for PrefillRequestOverlay<'_> {
         let is_generate = self.path.contains("inference/v1/generate");
         let is_responses = !is_generate && self.path.contains("/v1/responses");
 
-        let mut map = serializer.serialize_map(None)?;
-        for (k, v) in orig_map {
-            match k.as_str() {
-                "stream_options" | "stream" => continue,
-                "kv_transfer_params" if self.kv_transfer_params.is_some() => continue,
-                "sampling_params" if is_generate => continue,
-                "max_output_tokens" if is_responses => continue,
-                "max_tokens" if !is_generate && !is_responses => continue,
-                "max_completion_tokens" if !is_generate && !is_responses => {
-                    map.serialize_entry("max_completion_tokens", &1u64)?;
-                }
-                "min_tokens"
-                    if !is_generate && !is_responses && v.as_u64().is_some_and(|n| n > 1) =>
-                {
-                    map.serialize_entry("min_tokens", &1u64)?;
-                }
-                _ => {
-                    map.serialize_entry(k, v)?;
-                }
+        let base_entries = orig_map.iter().filter_map(|(k, v)| match k.as_str() {
+            "stream_options" | "stream" => None,
+            "kv_transfer_params" if self.kv_transfer_params.is_some() => None,
+            "sampling_params" if is_generate => None,
+            "max_output_tokens" if is_responses => None,
+            "max_tokens" if !is_generate && !is_responses => None,
+            "max_completion_tokens" if !is_generate && !is_responses => {
+                Some(("max_completion_tokens", OverrideValue::U64(1)))
             }
-        }
+            "min_tokens" if !is_generate && !is_responses && v.as_u64().is_some_and(|n| n > 1) => {
+                Some(("min_tokens", OverrideValue::U64(1)))
+            }
+            _ => Some((k.as_str(), OverrideValue::Borrowed(v))),
+        });
 
-        if is_generate {
-            match orig_map.get("sampling_params") {
-                Some(Value::Object(sp)) => {
-                    map.serialize_entry("sampling_params", &SamplingParamsOverlay(sp))?;
-                }
+        let limit_entry = if is_generate {
+            let sp_value = match orig_map.get("sampling_params") {
+                Some(Value::Object(sp)) => OverrideValue::SamplingParams(SamplingParamsOverlay(sp)),
                 Some(Value::Null) => {
-                    map.serialize_entry("sampling_params", &NullSamplingParamsOverride)?;
+                    OverrideValue::NullSamplingParams(NullSamplingParamsOverride { max_tokens: 1 })
                 }
-                Some(other) => {
-                    map.serialize_entry("sampling_params", other)?;
-                }
-                None => {
-                    map.serialize_entry("sampling_params", &DefaultPrefillSamplingParams)?;
-                }
-            }
+                Some(other) => OverrideValue::Borrowed(other),
+                None => OverrideValue::DefaultSamplingParams(DefaultPrefillSamplingParams {
+                    max_tokens: 1,
+                    min_tokens: 1,
+                }),
+            };
+            ("sampling_params", sp_value)
         } else if is_responses {
-            map.serialize_entry("max_output_tokens", &1u64)?;
+            ("max_output_tokens", OverrideValue::U64(1))
         } else {
-            map.serialize_entry("max_tokens", &1u64)?;
-        }
+            ("max_tokens", OverrideValue::U64(1))
+        };
 
-        map.serialize_entry("stream", &false)?;
-        if let Some(kv) = self.kv_transfer_params {
-            map.serialize_entry("kv_transfer_params", kv)?;
-        }
-        map.end()
+        let trailing_entries = [
+            Some(limit_entry),
+            Some(("stream", OverrideValue::Bool(false))),
+            self.kv_transfer_params
+                .map(|kv| ("kv_transfer_params", OverrideValue::Borrowed(kv))),
+        ]
+        .into_iter()
+        .flatten();
+
+        serializer.collect_map(base_entries.chain(trailing_entries))
     }
 }
 
