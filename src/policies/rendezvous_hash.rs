@@ -10,7 +10,6 @@ use std::sync::Arc;
 
 use tracing::info;
 
-use super::get_healthy_worker_indices;
 use super::hash_key;
 use super::LoadBalancingPolicy;
 use super::RequestHeaders;
@@ -46,23 +45,22 @@ impl LoadBalancingPolicy for RendezvousHashPolicy {
         request_text: Option<&str>,
         headers: Option<&RequestHeaders>,
     ) -> Option<usize> {
-        let healthy_indices = get_healthy_worker_indices(workers);
-
-        if healthy_indices.is_empty() {
+        if workers.is_empty() {
             return None;
         }
 
         let hash_key = hash_key::extract_hash_key(request_text, headers);
+        let hash_key_bytes = hash_key.as_bytes();
 
-        // Score each healthy worker and pick the highest
-        let selected_idx = healthy_indices
+        // Score each healthy worker directly without allocating intermediate indices or score keys
+        let selected_idx = workers
             .iter()
-            .max_by_key(|&&idx| {
-                let score_key = format!("{}:{}", hash_key, workers[idx].url());
-                ConsistentHashPolicy::fbi_hash(&score_key)
+            .enumerate()
+            .filter(|(_, w)| w.is_healthy() && w.circuit_breaker().can_execute())
+            .max_by_key(|(_, w)| {
+                ConsistentHashPolicy::fbi_hash_slices(&[hash_key_bytes, b":", w.url().as_bytes()])
             })
-            .copied()
-            .unwrap();
+            .map(|(idx, _)| idx)?;
 
         let worker_url = workers[selected_idx].url();
         info!(
@@ -225,5 +223,90 @@ mod tests {
         let idx2 = policy.select_worker_with_headers(&workers, None, Some(&headers));
         assert_eq!(idx1, idx2);
         assert!(idx1.is_some());
+    }
+
+    #[test]
+    fn test_rendezvous_selection_matches_baseline() {
+        let reg_workers: Vec<Arc<dyn Worker>> = (1..=6)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://worker{i}:8000"),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+        let unhealthy_workers: Vec<Arc<dyn Worker>> = (1..=6)
+            .map(|i| {
+                let w = BasicWorker::new(format!("http://worker{i}:8000"), WorkerType::Regular);
+                if i % 2 == 1 {
+                    w.set_healthy(false);
+                }
+                Arc::new(w) as Arc<dyn Worker>
+            })
+            .collect();
+        let dp_workers: Vec<Arc<dyn Worker>> = (0..6)
+            .map(|i| {
+                Arc::new(BasicWorker::new(
+                    format!("http://worker{}:8000@{}", i / 2 + 1, i),
+                    WorkerType::Regular,
+                )) as Arc<dyn Worker>
+            })
+            .collect();
+
+        let policy = RendezvousHashPolicy::new();
+        let sessions = [
+            "sess-0", "sess-1", "sess-2", "sess-3", "sess-4", "sess-5", "sess-6", "sess-7",
+        ];
+
+        let select_all = |pool: &[Arc<dyn Worker>]| -> Vec<Option<usize>> {
+            sessions
+                .iter()
+                .map(|s| {
+                    let mut h = RequestHeaders::new();
+                    h.insert("x-session-id".to_string(), (*s).to_string());
+                    policy.select_worker_with_headers(pool, None, Some(&h))
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            select_all(&reg_workers),
+            vec![
+                Some(0),
+                Some(2),
+                Some(3),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(5),
+                Some(3)
+            ]
+        );
+        assert_eq!(
+            select_all(&unhealthy_workers),
+            vec![
+                Some(1),
+                Some(5),
+                Some(3),
+                Some(3),
+                Some(3),
+                Some(5),
+                Some(5),
+                Some(3)
+            ]
+        );
+        assert_eq!(
+            select_all(&dp_workers),
+            vec![
+                Some(5),
+                Some(3),
+                Some(2),
+                Some(4),
+                Some(1),
+                Some(0),
+                Some(2),
+                Some(0)
+            ]
+        );
     }
 }

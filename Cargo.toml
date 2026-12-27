@@ -132,6 +132,11 @@ name = "otel_disabled_path"
 harness = false
 path = "benches/otel_disabled_path.rs"
 
+[[bench]]
+name = "hash_policies"
+harness = false
+path = "benches/hash_policies.rs"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
