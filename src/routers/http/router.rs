@@ -1021,8 +1021,12 @@ impl Router {
             None => self.policy_registry.get_default_policy(),
         };
 
-        // Convert headers for policies that need them (e.g., consistent_hash)
-        let request_headers = Self::headers_to_request_headers(headers);
+        // Convert headers only for policies that need them (e.g., consistent_hash, rendezvous_hash)
+        let request_headers = if policy.needs_headers() {
+            Self::headers_to_request_headers(headers)
+        } else {
+            None
+        };
 
         let idx = policy.select_worker_with_headers(&available, text, request_headers.as_ref())?;
         Some(available[idx].clone())
@@ -1038,9 +1042,9 @@ impl Router {
         let start = Instant::now();
         let is_stream = typed_req.is_stream();
 
-        // Re-check live URLs. Mix is rejected at init / add_worker; this
-        // catches a registry that somehow became mixed.
-        let pool = match crate::backend::classify_worker_urls(&self.get_worker_urls()) {
+        // Re-check live URLs in O(1) from atomic scheme counters. Mix is rejected
+        // at init / add_worker; this catches a registry that somehow became mixed.
+        let pool = match self.worker_registry.worker_pool_kind() {
             Ok(kind) => kind,
             Err(e) => {
                 return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
@@ -1081,7 +1085,15 @@ impl Router {
             None
         };
 
-        let text = typed_req.extract_text_for_routing();
+        let policy = match model_id {
+            Some(model) => self.policy_registry.get_policy_or_default(model),
+            None => self.policy_registry.get_default_policy(),
+        };
+        let text = if policy.needs_request_text() {
+            Some(typed_req.extract_text_for_routing())
+        } else {
+            None
+        };
 
         let response = RetryExecutor::execute_response_with_retry(
             &self.retry_config,
@@ -1110,7 +1122,7 @@ impl Router {
                     };
                     Some(worker)
                 } else {
-                    self.select_worker_for_model(model_id, Some(&text), headers)
+                    self.select_worker_for_model(model_id, text.as_deref(), headers)
                 };
                 let worker = match selected_worker {
                     Some(w) => w,
@@ -2466,7 +2478,11 @@ impl RouterTrait for Router {
                 .filter(|worker| worker.is_available())
         } else {
             let policy = self.policy_registry.get_default_policy();
-            let request_headers = Self::headers_to_request_headers(headers);
+            let request_headers = if policy.needs_headers() {
+                Self::headers_to_request_headers(headers)
+            } else {
+                None
+            };
             policy
                 .select_worker_with_headers(
                     &workers,
@@ -3332,5 +3348,310 @@ mod tests {
         assert!(registry.revision() > revision_before_recovery);
 
         health_checker.shutdown().await;
+    }
+
+    #[derive(Debug)]
+    struct SpyPolicy {
+        needs_headers_flag: bool,
+        needs_text_flag: bool,
+        saw_headers: std::sync::atomic::AtomicBool,
+        saw_text: std::sync::atomic::AtomicBool,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SpyPolicy {
+        fn new(needs_headers_flag: bool, needs_text_flag: bool) -> Self {
+            Self {
+                needs_headers_flag,
+                needs_text_flag,
+                saw_headers: std::sync::atomic::AtomicBool::new(false),
+                saw_text: std::sync::atomic::AtomicBool::new(false),
+                calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl crate::policies::LoadBalancingPolicy for SpyPolicy {
+        fn select_worker_with_headers(
+            &self,
+            workers: &[Arc<dyn Worker>],
+            request_text: Option<&str>,
+            headers: Option<&crate::policies::RequestHeaders>,
+        ) -> Option<usize> {
+            use std::sync::atomic::Ordering;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.saw_headers.store(headers.is_some(), Ordering::SeqCst);
+            self.saw_text
+                .store(request_text.is_some(), Ordering::SeqCst);
+            if workers.is_empty() {
+                None
+            } else {
+                Some(0)
+            }
+        }
+
+        fn name(&self) -> &'static str {
+            "spy"
+        }
+
+        fn needs_request_text(&self) -> bool {
+            self.needs_text_flag
+        }
+
+        fn needs_headers(&self) -> bool {
+            self.needs_headers_flag
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    #[derive(Clone, serde::Serialize)]
+    struct CountingRequest {
+        model: Option<String>,
+        prompt: String,
+        #[serde(skip)]
+        extract_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl GenerationRequest for CountingRequest {
+        fn is_stream(&self) -> bool {
+            false
+        }
+
+        fn get_model(&self) -> Option<&str> {
+            self.model.as_deref()
+        }
+
+        fn extract_text_for_routing(&self) -> String {
+            self.extract_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.prompt.clone()
+        }
+    }
+
+    fn create_test_router_with_policy_config(
+        policy_config: crate::config::types::PolicyConfig,
+        worker_urls: &[&str],
+    ) -> Router {
+        let worker_registry = Arc::new(WorkerRegistry::new());
+        let policy_registry = Arc::new(PolicyRegistry::new(policy_config));
+
+        let mut workers: Vec<Arc<dyn Worker>> = Vec::new();
+        for url in worker_urls {
+            let worker: Arc<dyn Worker> =
+                Arc::new(BasicWorker::new((*url).to_string(), WorkerType::Regular));
+            worker_registry.register(Arc::clone(&worker));
+            workers.push(worker);
+        }
+
+        let default_policy = policy_registry.get_default_policy();
+        if default_policy.requires_initialization() {
+            default_policy.init_workers(&workers);
+        }
+
+        let (_, rx) = tokio::sync::watch::channel(HashMap::new());
+        Router {
+            worker_registry,
+            policy_registry,
+            worker_startup_timeout_secs: 5,
+            worker_startup_check_interval_secs: 1,
+            intra_node_data_parallel_size: 1,
+            api_key: None,
+            client: Client::new(),
+            retry_config: RetryConfig {
+                max_retries: 1,
+                ..RetryConfig::default()
+            },
+            circuit_breaker_config: CircuitBreakerConfig::default(),
+            health_config: HealthConfig::default(),
+            frontend: crate::backend::EngineFrontend::new(),
+            _worker_loads: Arc::new(rx),
+            _load_monitor_handle: None,
+            program_scheduler: None,
+            _program_observation_handle: None,
+            program_targets_cache: Mutex::new(HashMap::new()),
+            program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+        }
+    }
+
+    #[test]
+    fn test_select_worker_for_model_gates_header_conversion_on_policy_needs_headers() {
+        use std::sync::atomic::Ordering;
+
+        let router = create_test_router_with_policy_config(
+            crate::config::types::PolicyConfig::RoundRobin,
+            &[],
+        );
+
+        let mut labels_no_headers = HashMap::new();
+        labels_no_headers.insert("model_id".to_string(), "model-no-headers".to_string());
+        router.worker_registry.register(Arc::new(
+            BasicWorker::new("http://w1:8000".to_string(), WorkerType::Regular)
+                .with_labels(labels_no_headers),
+        ));
+
+        let mut labels_with_headers = HashMap::new();
+        labels_with_headers.insert("model_id".to_string(), "model-with-headers".to_string());
+        router.worker_registry.register(Arc::new(
+            BasicWorker::new("http://w2:8000".to_string(), WorkerType::Regular)
+                .with_labels(labels_with_headers),
+        ));
+
+        let spy_no_headers = Arc::new(SpyPolicy::new(false, false));
+        let spy_with_headers = Arc::new(SpyPolicy::new(true, false));
+        router
+            .policy_registry
+            .set_model_policy("model-no-headers", spy_no_headers.clone());
+        router
+            .policy_registry
+            .set_model_policy("model-with-headers", spy_with_headers.clone());
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("sess-1"));
+
+        let selected1 =
+            router.select_worker_for_model(Some("model-no-headers"), None, Some(&headers));
+        assert!(selected1.is_some());
+        assert_eq!(spy_no_headers.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !spy_no_headers.saw_headers.load(Ordering::SeqCst),
+            "headers must not be converted when policy.needs_headers() is false"
+        );
+
+        let selected2 =
+            router.select_worker_for_model(Some("model-with-headers"), None, Some(&headers));
+        assert!(selected2.is_some());
+        assert_eq!(spy_with_headers.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            spy_with_headers.saw_headers.load(Ordering::SeqCst),
+            "headers must be converted when policy.needs_headers() is true"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_route_typed_request_gates_prompt_extraction_on_policy_needs_request_text() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Router with no workers so route_typed_request returns 503 right after policy prep,
+        // without making any network calls.
+        let router = create_test_router_with_policy_config(
+            crate::config::types::PolicyConfig::RoundRobin,
+            &[],
+        );
+
+        let spy_no_text = Arc::new(SpyPolicy::new(false, false));
+        let spy_with_text = Arc::new(SpyPolicy::new(false, true));
+        router
+            .policy_registry
+            .set_model_policy("model-no-text", spy_no_text);
+        router
+            .policy_registry
+            .set_model_policy("model-with-text", spy_with_text);
+
+        let calls_no_text = Arc::new(AtomicUsize::new(0));
+        let req_no_text = CountingRequest {
+            model: Some("model-no-text".to_string()),
+            prompt: "large prompt".to_string(),
+            extract_calls: Arc::clone(&calls_no_text),
+        };
+        let resp = router
+            .route_typed_request(None, &req_no_text, "/v1/completions", Some("model-no-text"))
+            .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            calls_no_text.load(Ordering::SeqCst),
+            0,
+            "extract_text_for_routing must be skipped when policy.needs_request_text() is false"
+        );
+
+        let calls_with_text = Arc::new(AtomicUsize::new(0));
+        let req_with_text = CountingRequest {
+            model: Some("model-with-text".to_string()),
+            prompt: "large prompt".to_string(),
+            extract_calls: Arc::clone(&calls_with_text),
+        };
+        let resp = router
+            .route_typed_request(
+                None,
+                &req_with_text,
+                "/v1/completions",
+                Some("model-with-text"),
+            )
+            .await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            calls_with_text.load(Ordering::SeqCst),
+            1,
+            "extract_text_for_routing must run once when policy.needs_request_text() is true"
+        );
+    }
+
+    #[test]
+    fn test_rendezvous_hash_and_cache_aware_receive_required_inputs() {
+        // 1. RendezvousHashPolicy receives headers (x-session-id) and prompt fallback text.
+        let rendezvous_router = create_test_router_with_policy_config(
+            crate::config::types::PolicyConfig::RendezvousHash,
+            &[
+                "http://worker1:8080",
+                "http://worker2:8080",
+                "http://worker3:8080",
+            ],
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert("x-session-id", HeaderValue::from_static("rv-session-42"));
+        let first = rendezvous_router
+            .select_worker_for_model(None, Some("fallback prompt"), Some(&headers))
+            .expect("should select worker");
+        for _ in 0..5 {
+            let next = rendezvous_router
+                .select_worker_for_model(None, Some("different prompt"), Some(&headers))
+                .expect("should select worker");
+            assert_eq!(
+                next.url(),
+                first.url(),
+                "RendezvousHash should stick by x-session-id header"
+            );
+        }
+
+        // Without headers, RendezvousHash falls back to request text.
+        let text_first = rendezvous_router
+            .select_worker_for_model(None, Some("stable prompt key"), None)
+            .expect("should select worker");
+        for _ in 0..5 {
+            let text_next = rendezvous_router
+                .select_worker_for_model(None, Some("stable prompt key"), None)
+                .expect("should select worker");
+            assert_eq!(
+                text_next.url(),
+                text_first.url(),
+                "RendezvousHash should stick by request text when headers are absent"
+            );
+        }
+
+        // 2. CacheAwarePolicy receives prompt text (and does not require headers).
+        let cache_router = create_test_router_with_policy_config(
+            crate::config::types::PolicyConfig::CacheAware {
+                cache_threshold: 0.5,
+                balance_abs_threshold: 32,
+                balance_rel_threshold: 1.5,
+                eviction_interval_secs: 0,
+                max_tree_size: 1000,
+            },
+            &["http://worker1:8080", "http://worker2:8080"],
+        );
+        let prompt = "The quick brown fox jumps over the lazy dog";
+        let first_cached = cache_router
+            .select_worker_for_model(None, Some(prompt), Some(&headers))
+            .expect("should select worker");
+        let second_cached = cache_router
+            .select_worker_for_model(None, Some(prompt), None)
+            .expect("should select worker");
+        assert_eq!(
+            second_cached.url(),
+            first_cached.url(),
+            "CacheAwarePolicy should route identical prompt prefix to the same worker"
+        );
     }
 }

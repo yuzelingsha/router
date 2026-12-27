@@ -148,6 +148,13 @@ impl PolicyRegistry {
             .unwrap_or_else(|| self.get_default_policy())
     }
 
+    /// Directly set the policy for a model (test helper).
+    #[cfg(test)]
+    pub(crate) fn set_model_policy(&self, model_id: &str, policy: Arc<dyn LoadBalancingPolicy>) {
+        let mut policies = self.model_policies.write().unwrap();
+        policies.insert(model_id.to_string(), policy);
+    }
+
     /// Determine policy for a new model
     fn determine_policy_for_model(
         &self,

@@ -1,10 +1,18 @@
+use axum::http::{HeaderMap, HeaderName, HeaderValue};
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use serde_json::{from_str, to_string, to_value, to_vec};
+use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
+use vllm_router_rs::backend::classify_worker_urls;
+use vllm_router_rs::core::{BasicWorker, Worker, WorkerRegistry, WorkerType};
+use vllm_router_rs::policies::{
+    CacheAwareConfig, CacheAwarePolicy, LoadBalancingPolicy, RequestHeaders, RoundRobinPolicy,
+};
 use vllm_router_rs::protocols::spec::{
     ChatCompletionRequest, ChatMessage, CompletionRequest, GenerateParameters, GenerateRequest,
-    PromptInput, SamplingParams, UserMessageContent,
+    GenerationRequest, PromptInput, SamplingParams, UserMessageContent,
 };
 
 /// Create a default GenerateRequest for benchmarks with minimal fields set
@@ -525,6 +533,185 @@ fn benchmark_summary(c: &mut Criterion) {
     group.finish();
 }
 
+fn convert_headers(headers: &HeaderMap) -> RequestHeaders {
+    headers
+        .iter()
+        .filter_map(|(name, value)| {
+            value
+                .to_str()
+                .ok()
+                .map(|v| (name.as_str().to_lowercase(), v.to_string()))
+        })
+        .collect()
+}
+
+/// Benchmark baseline vs post-fix worker pool classification with 100 workers.
+fn bench_worker_pool_classification(c: &mut Criterion) {
+    let mut group = c.benchmark_group("worker_pool_classification_100_workers");
+
+    let registry = WorkerRegistry::new();
+    for i in 0..100 {
+        registry.register(Arc::new(BasicWorker::new(
+            format!("http://worker-{i}:8000"),
+            WorkerType::Regular,
+        )));
+    }
+
+    group.bench_function("baseline_scan_and_clone_urls", |b| {
+        b.iter(|| {
+            let urls = registry.get_all_urls();
+            let kind = classify_worker_urls(black_box(&urls)).unwrap();
+            black_box(kind);
+        });
+    });
+
+    group.bench_function("post_fix_atomic_pool_kind", |b| {
+        b.iter(|| {
+            let kind = registry.worker_pool_kind().unwrap();
+            black_box(kind);
+        });
+    });
+
+    group.finish();
+}
+
+/// Benchmark baseline vs post-fix policy input preparation (20 headers, 16 KB prompt).
+fn bench_policy_input_prep(c: &mut Criterion) {
+    let mut group = c.benchmark_group("policy_input_prep_20_headers_16kb_prompt");
+
+    let mut headers = HeaderMap::new();
+    for i in 0..20 {
+        let name = HeaderName::from_bytes(format!("x-custom-header-{i}").as_bytes()).unwrap();
+        let value = HeaderValue::from_str(&format!("header-value-{i}-abcdef0123456789")).unwrap();
+        headers.insert(name, value);
+    }
+
+    let prompt_16kb = "a".repeat(16 * 1024);
+    let completion_req = CompletionRequest {
+        model: Some("llama-3".to_string()),
+        prompt: PromptInput::String(prompt_16kb),
+        ..default_completion_request()
+    };
+
+    let round_robin = RoundRobinPolicy::new();
+    let cache_aware = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+
+    group.bench_function("baseline_unconditional_headers_and_text", |b| {
+        b.iter(|| {
+            let text = black_box(&completion_req).extract_text_for_routing();
+            let req_headers = convert_headers(black_box(&headers));
+            black_box((text, req_headers));
+        });
+    });
+
+    group.bench_function("post_fix_gated_round_robin", |b| {
+        b.iter(|| {
+            let text = if round_robin.needs_request_text() {
+                Some(black_box(&completion_req).extract_text_for_routing())
+            } else {
+                None
+            };
+            let req_headers = if round_robin.needs_headers() {
+                Some(convert_headers(black_box(&headers)))
+            } else {
+                None
+            };
+            black_box((text, req_headers));
+        });
+    });
+
+    group.bench_function("post_fix_gated_cache_aware", |b| {
+        b.iter(|| {
+            let text = if cache_aware.needs_request_text() {
+                Some(black_box(&completion_req).extract_text_for_routing())
+            } else {
+                None
+            };
+            let req_headers = if cache_aware.needs_headers() {
+                Some(convert_headers(black_box(&headers)))
+            } else {
+                None
+            };
+            black_box((text, req_headers));
+        });
+    });
+
+    group.finish();
+}
+
+/// Benchmark CacheAwarePolicy selection across 50 registered models with DEBUG disabled.
+fn bench_cache_aware_50_models_debug_disabled(c: &mut Criterion) {
+    let mut group = c.benchmark_group("cache_aware_selection_50_models_debug_disabled");
+
+    let policy = CacheAwarePolicy::with_config(CacheAwareConfig {
+        eviction_interval_secs: 0,
+        ..Default::default()
+    });
+
+    let mut model0_workers: Vec<Arc<dyn Worker>> = Vec::new();
+    let mut all_workers: Vec<Arc<dyn Worker>> = Vec::new();
+    let model_keys: Vec<String> = (0..50).map(|i| format!("model-{i}")).collect();
+    let baseline_trees: dashmap::DashMap<String, ()> = dashmap::DashMap::new();
+    for (model_idx, model_id) in model_keys.iter().enumerate() {
+        baseline_trees.insert(model_id.clone(), ());
+        for worker_idx in 0..2 {
+            let mut labels = HashMap::new();
+            labels.insert("model_id".to_string(), model_id.clone());
+            let worker: Arc<dyn Worker> = Arc::new(
+                BasicWorker::new(
+                    format!("http://m{model_idx}-w{worker_idx}:8000"),
+                    WorkerType::Regular,
+                )
+                .with_labels(labels),
+            );
+            if model_idx == 0 {
+                model0_workers.push(Arc::clone(&worker));
+            }
+            all_workers.push(worker);
+        }
+    }
+    policy.init_workers(&all_workers);
+
+    let prompt = "Explain how prefix caching improves LLM inference latency";
+    let _ = policy.select_worker_with_headers(&model0_workers, Some(prompt), None);
+
+    group.bench_function("baseline_with_unguarded_key_clone", |b| {
+        b.iter(|| {
+            let cloned_keys: Vec<String> = baseline_trees
+                .iter()
+                .map(|entry| entry.key().clone())
+                .collect();
+            black_box(cloned_keys);
+            let idx = policy
+                .select_worker_with_headers(
+                    black_box(&model0_workers),
+                    Some(black_box(prompt)),
+                    None,
+                )
+                .unwrap();
+            black_box(idx);
+        });
+    });
+
+    group.bench_function("post_fix_guarded_debug_disabled", |b| {
+        b.iter(|| {
+            let idx = policy
+                .select_worker_with_headers(
+                    black_box(&model0_workers),
+                    Some(black_box(prompt)),
+                    None,
+                )
+                .unwrap();
+            black_box(idx);
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     benchmark_summary,
@@ -532,6 +719,9 @@ criterion_group!(
     bench_json_deserialization,
     bench_direct_json_routing,
     bench_throughput_by_size,
-    bench_full_round_trip
+    bench_full_round_trip,
+    bench_worker_pool_classification,
+    bench_policy_input_prep,
+    bench_cache_aware_50_models_debug_disabled
 );
 criterion_main!(benches);

@@ -2,13 +2,21 @@
 //!
 //! Provides centralized registry for workers with model-based indexing
 
+use crate::backend::{is_grpc_url, WorkerPoolKind};
 use crate::core::{ConnectionMode, Worker, WorkerType};
 use dashmap::DashMap;
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     Arc, RwLock,
 };
 use uuid::Uuid;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerUrlScheme {
+    Http,
+    Grpc,
+    Grpcs,
+}
 
 /// Unique identifier for a worker
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -63,6 +71,11 @@ pub struct WorkerRegistry {
 
     /// Monotonic topology and availability revision for read-side caches.
     revision: Arc<AtomicU64>,
+
+    /// Atomic counters of registered workers by URL scheme for O(1) pool classification.
+    http_count: AtomicUsize,
+    grpc_count: AtomicUsize,
+    grpcs_count: AtomicUsize,
 }
 
 impl WorkerRegistry {
@@ -76,6 +89,61 @@ impl WorkerRegistry {
             connection_workers: Arc::new(DashMap::new()),
             url_to_id: Arc::new(DashMap::new()),
             revision: Arc::new(AtomicU64::new(0)),
+            http_count: AtomicUsize::new(0),
+            grpc_count: AtomicUsize::new(0),
+            grpcs_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn url_scheme_kind(url: &str) -> WorkerUrlScheme {
+        if url.starts_with("grpcs://") {
+            WorkerUrlScheme::Grpcs
+        } else if is_grpc_url(url) {
+            WorkerUrlScheme::Grpc
+        } else {
+            WorkerUrlScheme::Http
+        }
+    }
+
+    fn counter_for_scheme(&self, scheme: WorkerUrlScheme) -> &AtomicUsize {
+        match scheme {
+            WorkerUrlScheme::Http => &self.http_count,
+            WorkerUrlScheme::Grpc => &self.grpc_count,
+            WorkerUrlScheme::Grpcs => &self.grpcs_count,
+        }
+    }
+
+    fn increment_scheme_count(&self, scheme: WorkerUrlScheme) {
+        self.counter_for_scheme(scheme)
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn decrement_scheme_count(&self, scheme: WorkerUrlScheme) {
+        let prev = self
+            .counter_for_scheme(scheme)
+            .fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "worker scheme counter underflow for {:?}", scheme);
+    }
+
+    /// Classify the current worker pool in O(1) from atomic scheme counters
+    /// without scanning DashMap shards or cloning worker URLs.
+    pub fn worker_pool_kind(&self) -> Result<Option<WorkerPoolKind>, String> {
+        let grpcs = self.grpcs_count.load(Ordering::Acquire);
+        if grpcs > 0 {
+            return Err(
+                "grpcs:// workers require tonic TLS support, which is not enabled yet".to_string(),
+            );
+        }
+
+        let http = self.http_count.load(Ordering::Acquire);
+        let grpc = self.grpc_count.load(Ordering::Acquire);
+        match (http > 0, grpc > 0) {
+            (true, true) => Err("mixed worker schemes are not supported \
+                 (grpc:// is token_ids-only; http:// proxies text)"
+                .to_string()),
+            (true, false) => Ok(Some(WorkerPoolKind::Http)),
+            (false, true) => Ok(Some(WorkerPoolKind::Grpc)),
+            (false, false) => Ok(None),
         }
     }
 
@@ -88,8 +156,17 @@ impl WorkerRegistry {
             WorkerId::new()
         };
 
-        // Store worker
-        self.workers.insert(worker_id.clone(), worker.clone());
+        // Store worker and maintain scheme counters (handling URL re-registration)
+        let new_scheme = Self::url_scheme_kind(worker.url());
+        if let Some(previous) = self.workers.insert(worker_id.clone(), worker.clone()) {
+            let old_scheme = Self::url_scheme_kind(previous.url());
+            if old_scheme != new_scheme {
+                self.increment_scheme_count(new_scheme);
+                self.decrement_scheme_count(old_scheme);
+            }
+        } else {
+            self.increment_scheme_count(new_scheme);
+        }
 
         // Update URL mapping
         self.url_to_id
@@ -130,6 +207,8 @@ impl WorkerRegistry {
     /// Remove a worker by ID
     pub fn remove(&self, worker_id: &WorkerId) -> Option<Arc<dyn Worker>> {
         if let Some((_, worker)) = self.workers.remove(worker_id) {
+            self.decrement_scheme_count(Self::url_scheme_kind(worker.url()));
+
             // Remove from URL mapping
             self.url_to_id.remove(worker.url());
 
@@ -557,5 +636,153 @@ mod tests {
         let llama_workers_after = registry.get_by_model_fast("llama-3");
         assert_eq!(llama_workers_after.len(), 1);
         assert_eq!(llama_workers_after[0].url(), "http://worker2:8080");
+    }
+
+    fn assert_pool_kind_parity(registry: &WorkerRegistry) {
+        let cached = registry.worker_pool_kind();
+        let scanned = crate::backend::classify_worker_urls(&registry.get_all_urls());
+
+        match (&cached, &scanned) {
+            (Ok(c), Ok(s)) => assert_eq!(c, s, "worker_pool_kind Ok mismatch"),
+            (Err(c), Err(s)) => {
+                if s.contains("grpcs://") {
+                    assert!(
+                        c.contains("grpcs://"),
+                        "expected grpcs error, got: cached={c:?}, scanned={s:?}"
+                    );
+                } else {
+                    assert!(
+                        c.contains("mixed worker schemes"),
+                        "expected mixed error, got: cached={c:?}, scanned={s:?}"
+                    );
+                }
+            }
+            _ => panic!(
+                "worker_pool_kind parity mismatch: cached={:?}, scanned={:?}",
+                cached, scanned
+            ),
+        }
+
+        // Regression check: atomic scheme counters must never drift from workers map length.
+        let total_counted = registry.http_count.load(Ordering::Acquire)
+            + registry.grpc_count.load(Ordering::Acquire)
+            + registry.grpcs_count.load(Ordering::Acquire);
+        assert_eq!(
+            total_counted,
+            registry.workers.len(),
+            "atomic scheme counters drifted from workers.len()"
+        );
+    }
+
+    #[test]
+    fn test_worker_pool_kind_matches_classify_worker_urls() {
+        use crate::core::BasicWorker;
+
+        let registry = WorkerRegistry::new();
+
+        // Empty pool
+        assert_eq!(registry.worker_pool_kind().unwrap(), None);
+        assert_pool_kind_parity(&registry);
+
+        // HTTP + HTTPS pool
+        let w_http = registry.register(Arc::new(BasicWorker::new(
+            "http://worker1:8000".to_string(),
+            WorkerType::Regular,
+        )));
+        let _w_https = registry.register(Arc::new(BasicWorker::new(
+            "https://worker2:8443".to_string(),
+            WorkerType::Regular,
+        )));
+        assert_eq!(
+            registry.worker_pool_kind().unwrap(),
+            Some(WorkerPoolKind::Http)
+        );
+        assert_pool_kind_parity(&registry);
+
+        // Re-registering an existing URL must not drift counters
+        let w_http_rereg = registry.register(Arc::new(BasicWorker::new(
+            "http://worker1:8000".to_string(),
+            WorkerType::Regular,
+        )));
+        assert_eq!(w_http, w_http_rereg);
+        assert_eq!(registry.http_count.load(Ordering::Acquire), 2);
+        assert_pool_kind_parity(&registry);
+
+        // Removing non-existent worker IDs / URLs must not drift counters
+        assert!(registry.remove(&WorkerId::new()).is_none());
+        assert!(registry
+            .remove_by_url("http://does-not-exist:8000")
+            .is_none());
+        assert_pool_kind_parity(&registry);
+
+        // Remove all HTTP workers -> empty pool
+        assert!(registry.remove(&w_http).is_some());
+        assert!(registry.remove(&w_http).is_none()); // duplicate remove is a no-op
+        assert!(registry.remove_by_url("https://worker2:8443").is_some());
+        assert_eq!(registry.worker_pool_kind().unwrap(), None);
+        assert_pool_kind_parity(&registry);
+
+        // gRPC pool (including @dp_rank suffix)
+        let w_grpc1 = registry.register(Arc::new(BasicWorker::new(
+            "grpc://worker1:50051".to_string(),
+            WorkerType::Regular,
+        )));
+        let _w_grpc2 = registry.register(Arc::new(BasicWorker::new(
+            "grpc://worker2:50051@0".to_string(),
+            WorkerType::Regular,
+        )));
+        assert_eq!(
+            registry.worker_pool_kind().unwrap(),
+            Some(WorkerPoolKind::Grpc)
+        );
+        assert_pool_kind_parity(&registry);
+
+        // Re-registering gRPC URL must not drift counters
+        registry.register(Arc::new(BasicWorker::new(
+            "grpc://worker1:50051".to_string(),
+            WorkerType::Regular,
+        )));
+        assert_eq!(registry.grpc_count.load(Ordering::Acquire), 2);
+        assert_pool_kind_parity(&registry);
+
+        // Mixed pool (gRPC + HTTP) -> Err
+        let w_mixed = registry.register(Arc::new(BasicWorker::new(
+            "http://worker3:8000".to_string(),
+            WorkerType::Regular,
+        )));
+        let mixed_err = registry.worker_pool_kind().unwrap_err();
+        assert!(mixed_err.contains("mixed worker schemes"));
+        assert_pool_kind_parity(&registry);
+
+        // Removing the HTTP worker restores pure gRPC pool
+        assert!(registry.remove(&w_mixed).is_some());
+        assert_eq!(
+            registry.worker_pool_kind().unwrap(),
+            Some(WorkerPoolKind::Grpc)
+        );
+        assert_pool_kind_parity(&registry);
+
+        // grpcs:// rejection
+        let w_grpcs = registry.register(Arc::new(BasicWorker::new(
+            "grpcs://worker4:50051".to_string(),
+            WorkerType::Regular,
+        )));
+        let grpcs_err = registry.worker_pool_kind().unwrap_err();
+        assert!(grpcs_err.contains("grpcs:// workers require tonic TLS"));
+        assert_pool_kind_parity(&registry);
+
+        // Removing grpcs:// restores gRPC pool
+        assert!(registry.remove(&w_grpcs).is_some());
+        assert_eq!(
+            registry.worker_pool_kind().unwrap(),
+            Some(WorkerPoolKind::Grpc)
+        );
+        assert_pool_kind_parity(&registry);
+
+        // Removing remaining gRPC workers returns to empty
+        assert!(registry.remove(&w_grpc1).is_some());
+        assert!(registry.remove_by_url("grpc://worker2:50051@0").is_some());
+        assert_eq!(registry.worker_pool_kind().unwrap(), None);
+        assert_pool_kind_parity(&registry);
     }
 }

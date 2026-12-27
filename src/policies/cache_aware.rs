@@ -344,8 +344,10 @@ impl LoadBalancingPolicy for CacheAwarePolicy {
         // DashMap only locks the specific shard containing this key
         let tree = self.trees.get(model_id).map(|entry| entry.value().clone());
 
-        let keys: Vec<_> = self.trees.iter().map(|entry| entry.key().clone()).collect();
-        debug!("Available tree keys: {:?}", keys);
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let keys: Vec<_> = self.trees.iter().map(|entry| entry.key().clone()).collect();
+            debug!("Available tree keys: {:?}", keys);
+        }
 
         let Some(tree) = tree else {
             // No tree for this model, log warning and use random selection
@@ -684,5 +686,82 @@ mod tests {
                 .target_id,
             "rank-0"
         );
+    }
+
+    #[test]
+    fn test_cache_aware_skips_tree_key_scan_when_debug_disabled() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let policy = Arc::new(CacheAwarePolicy::with_config(CacheAwareConfig {
+            eviction_interval_secs: 0,
+            ..Default::default()
+        }));
+
+        let mut model0_workers: Vec<Arc<dyn Worker>> = Vec::new();
+        let mut all_workers: Vec<Arc<dyn Worker>> = Vec::new();
+        for model_idx in 0..50 {
+            let model_id = format!("model-{model_idx}");
+            for worker_idx in 0..2 {
+                let mut labels = HashMap::new();
+                labels.insert("model_id".to_string(), model_id.clone());
+                let worker: Arc<dyn Worker> = Arc::new(
+                    BasicWorker::new(
+                        format!("http://m{model_idx}-w{worker_idx}:8000"),
+                        WorkerType::Regular,
+                    )
+                    .with_labels(labels),
+                );
+                if model_idx == 0 {
+                    model0_workers.push(Arc::clone(&worker));
+                }
+                all_workers.push(worker);
+            }
+        }
+        policy.init_workers(&all_workers);
+
+        // Find an unrelated model key stored in a different DashMap shard than "model-0"
+        // and hold an exclusive write guard on that shard. If select_worker_with_headers
+        // runs an unguarded self.trees.iter(), it will block trying to read this shard.
+        let unrelated_guard = (1..50)
+            .find_map(|i| {
+                let candidate = format!("model-{i}");
+                let guard = policy.trees.get_mut(&candidate)?;
+                if matches!(
+                    policy.trees.try_get("model-0"),
+                    dashmap::try_result::TryResult::Present(_)
+                ) {
+                    Some(guard)
+                } else {
+                    None
+                }
+            })
+            .expect("expected at least one model in a different DashMap shard");
+
+        let (tx, rx) = mpsc::channel();
+        let policy_clone = Arc::clone(&policy);
+        let workers_clone = model0_workers.clone();
+        let handle = std::thread::spawn(move || {
+            // Use an INFO-level subscriber so DEBUG is disabled.
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .finish();
+            let selected = tracing::subscriber::with_default(subscriber, || {
+                policy_clone.select_worker_with_headers(
+                    &workers_clone,
+                    Some("shared prompt prefix"),
+                    None,
+                )
+            });
+            let _ = tx.send(selected);
+        });
+
+        let selected = rx.recv_timeout(Duration::from_secs(1)).expect(
+            "select_worker_with_headers blocked on unrelated DashMap shard; unguarded self.trees.iter() regression?",
+        );
+        assert!(selected.is_some());
+
+        drop(unrelated_guard);
+        handle.join().unwrap();
     }
 }
