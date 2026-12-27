@@ -15,12 +15,22 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use futures_util::StreamExt;
 use reqwest::Client;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
+
+const CONTROL_PLANE_FANOUT_CONCURRENCY: usize = 32;
+const CONTROL_PLANE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+
+enum WorkerPostOutcome {
+    Ok,
+    Status(StatusCode),
+    Error(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct PdRouterBase {
@@ -101,25 +111,64 @@ impl PdRouterBase {
         let workers = self.worker_registry.get_by_type(&worker_type_enum);
         let urls: Vec<String> = workers.iter().map(|w| w.url().to_string()).collect();
 
-        // Process each worker
-        for worker_url in urls {
-            // Extract base URL if DP-aware format (e.g., http://127.0.0.1:8081@0 → http://127.0.0.1:8081)
-            let (base_url, _) = super::dp_utils::parse_worker_url(&worker_url);
-            let url = format!("{}/{}", base_url, endpoint);
-            match self.client.post(&url).send().await {
-                Ok(res) if res.status().is_success() => {
+        // Deduplicate base URLs via dp_utils::parse_worker_url
+        let mut seen = HashSet::new();
+        let mut unique_base_urls = Vec::new();
+        let mut parsed_bases = Vec::with_capacity(urls.len());
+        for worker_url in &urls {
+            let (base_url, _) = super::dp_utils::parse_worker_url(worker_url);
+            if seen.insert(base_url.clone()) {
+                unique_base_urls.push(base_url.clone());
+            }
+            parsed_bases.push(base_url);
+        }
+
+        // Fan out POST requests across unique base URLs with bounded concurrency and timeout
+        let client = self.client.clone();
+        let endpoint = endpoint.to_string();
+        let outcomes: HashMap<String, WorkerPostOutcome> = futures::stream::iter(unique_base_urls)
+            .map(move |base_url| {
+                let client = client.clone();
+                let endpoint = endpoint.clone();
+                async move {
+                    let url = format!("{}/{}", base_url, endpoint);
+                    let outcome = match client
+                        .post(&url)
+                        .timeout(CONTROL_PLANE_REQUEST_TIMEOUT)
+                        .send()
+                        .await
+                    {
+                        Ok(res) if res.status().is_success() => WorkerPostOutcome::Ok,
+                        Ok(res) => WorkerPostOutcome::Status(res.status()),
+                        Err(e) => WorkerPostOutcome::Error(e.to_string()),
+                    };
+                    (base_url, outcome)
+                }
+            })
+            .buffer_unordered(CONTROL_PLANE_FANOUT_CONCURRENCY)
+            .collect()
+            .await;
+
+        // Map each host outcome back to all associated DP-qualified worker URLs
+        for (worker_url, base_url) in urls.into_iter().zip(parsed_bases) {
+            match outcomes.get(&base_url) {
+                Some(WorkerPostOutcome::Ok) => {
                     results.push(format!("{} {}: OK", worker_type, worker_url));
                 }
-                Ok(res) => {
+                Some(WorkerPostOutcome::Status(status)) => {
                     errors.push(format!(
                         "{} {} returned status: {}",
-                        worker_type,
-                        worker_url,
-                        res.status()
+                        worker_type, worker_url, status
                     ));
                 }
-                Err(e) => {
-                    errors.push(format!("{} {} error: {}", worker_type, worker_url, e));
+                Some(WorkerPostOutcome::Error(err)) => {
+                    errors.push(format!("{} {} error: {}", worker_type, worker_url, err));
+                }
+                None => {
+                    errors.push(format!(
+                        "{} {} error: missing response for base URL {}",
+                        worker_type, worker_url, base_url
+                    ));
                 }
             }
         }
@@ -687,24 +736,30 @@ impl PdRouterBase {
         decode_policy: Arc<dyn LoadBalancingPolicy>,
     ) {
         loop {
+            let mut base_to_workers: HashMap<String, Vec<String>> = HashMap::new();
+            for url in &worker_urls {
+                let (base_url, _) = super::dp_utils::parse_worker_url(url);
+                base_to_workers
+                    .entry(base_url)
+                    .or_default()
+                    .push(url.clone());
+            }
+
+            let unique_base_urls: Vec<String> = base_to_workers.keys().cloned().collect();
+            let base_loads = fetch_unique_worker_loads(
+                &client,
+                unique_base_urls,
+                CONTROL_PLANE_FANOUT_CONCURRENCY,
+                CONTROL_PLANE_REQUEST_TIMEOUT,
+            )
+            .await;
+
             let mut loads = HashMap::new();
-
-            let futures: Vec<_> = worker_urls
-                .iter()
-                .map(|url| {
-                    let client = client.clone();
-                    let url = url.clone();
-                    async move {
-                        let load = get_worker_load(&client, &url).await.unwrap_or(0);
-                        (url, load)
-                    }
-                })
-                .collect();
-
-            let results = futures_util::future::join_all(futures).await;
-
-            for (url, load) in results {
-                loads.insert(url, load);
+            for (base_url, associated_urls) in base_to_workers {
+                let load = base_loads.get(&base_url).copied().flatten().unwrap_or(0);
+                for url in associated_urls {
+                    loads.insert(url, load);
+                }
             }
 
             debug!("Worker loads updated: {:?}", loads);
@@ -726,8 +781,38 @@ impl PdRouterBase {
 
 // Helper functions
 
-async fn get_worker_load(client: &Client, worker_url: &str) -> Option<isize> {
-    match client.get(format!("{}/get_load", worker_url)).send().await {
+async fn fetch_unique_worker_loads(
+    client: &Client,
+    unique_base_urls: Vec<String>,
+    concurrency: usize,
+    timeout: Duration,
+) -> HashMap<String, Option<isize>> {
+    let concurrency = concurrency.max(1);
+    futures::stream::iter(unique_base_urls)
+        .map(|base_url| {
+            let client = client.clone();
+            async move {
+                let load = get_worker_load_with_timeout(&client, &base_url, timeout).await;
+                (base_url, load)
+            }
+        })
+        .buffer_unordered(concurrency)
+        .collect()
+        .await
+}
+
+async fn get_worker_load_with_timeout(
+    client: &Client,
+    worker_url: &str,
+    timeout: Duration,
+) -> Option<isize> {
+    let (base_url, _) = super::dp_utils::parse_worker_url(worker_url);
+    match client
+        .get(format!("{}/get_load", base_url))
+        .timeout(timeout)
+        .send()
+        .await
+    {
         Ok(res) if res.status().is_success() => match res.bytes().await {
             Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
                 Ok(data) => data
@@ -735,25 +820,25 @@ async fn get_worker_load(client: &Client, worker_url: &str) -> Option<isize> {
                     .and_then(|v| v.as_i64())
                     .map(|v| v as isize),
                 Err(e) => {
-                    debug!("Failed to parse load response from {}: {}", worker_url, e);
+                    debug!("Failed to parse load response from {}: {}", base_url, e);
                     None
                 }
             },
             Err(e) => {
-                debug!("Failed to read load response from {}: {}", worker_url, e);
+                debug!("Failed to read load response from {}: {}", base_url, e);
                 None
             }
         },
         Ok(res) => {
             debug!(
                 "Worker {} returned non-success status: {}",
-                worker_url,
+                base_url,
                 res.status()
             );
             None
         }
         Err(e) => {
-            debug!("Failed to get load from {}: {}", worker_url, e);
+            debug!("Failed to get load from {}: {}", base_url, e);
             None
         }
     }
@@ -966,19 +1051,17 @@ impl PdRouterBase {
     }
 
     pub async fn flush_cache(&self) -> Response {
-        // Process both prefill and decode workers
-        let (prefill_results, prefill_errors) = self
-            .process_workers(
+        // Process both prefill and decode workers concurrently
+        let ((prefill_results, prefill_errors), (decode_results, decode_errors)) = tokio::join!(
+            self.process_workers(
                 WorkerType::Prefill {
                     bootstrap_port: None,
                 },
                 "Prefill",
                 "flush_cache",
-            )
-            .await;
-        let (decode_results, decode_errors) = self
-            .process_workers(WorkerType::Decode, "Decode", "flush_cache")
-            .await;
+            ),
+            self.process_workers(WorkerType::Decode, "Decode", "flush_cache"),
+        );
 
         // Combine results and errors
         let mut results = prefill_results;
@@ -1008,10 +1091,44 @@ impl PdRouterBase {
         let mut loads = HashMap::new();
         let mut errors = Vec::new();
 
-        // Process prefill workers
         let prefill_urls = self.get_prefill_worker_urls();
-        for worker_url in prefill_urls {
-            match get_worker_load(&self.client, &worker_url).await {
+        let decode_urls = self.get_decode_worker_urls();
+
+        // Deduplicate base URLs across both prefill and decode pools
+        let mut seen = HashSet::new();
+        let mut unique_base_urls = Vec::new();
+        let prefill_pairs: Vec<(String, String)> = prefill_urls
+            .into_iter()
+            .map(|worker_url| {
+                let (base_url, _) = super::dp_utils::parse_worker_url(&worker_url);
+                if seen.insert(base_url.clone()) {
+                    unique_base_urls.push(base_url.clone());
+                }
+                (worker_url, base_url)
+            })
+            .collect();
+        let decode_pairs: Vec<(String, String)> = decode_urls
+            .into_iter()
+            .map(|worker_url| {
+                let (base_url, _) = super::dp_utils::parse_worker_url(&worker_url);
+                if seen.insert(base_url.clone()) {
+                    unique_base_urls.push(base_url.clone());
+                }
+                (worker_url, base_url)
+            })
+            .collect();
+
+        // Fetch all unique base URLs concurrently with bounded parallelism and timeout
+        let base_loads = fetch_unique_worker_loads(
+            &self.client,
+            unique_base_urls,
+            CONTROL_PLANE_FANOUT_CONCURRENCY,
+            CONTROL_PLANE_REQUEST_TIMEOUT,
+        )
+        .await;
+
+        for (worker_url, base_url) in prefill_pairs {
+            match base_loads.get(&base_url).copied().flatten() {
                 Some(load) => {
                     loads.insert(format!("prefill_{}", worker_url), load);
                 }
@@ -1021,10 +1138,8 @@ impl PdRouterBase {
             }
         }
 
-        // Process decode workers
-        let decode_urls = self.get_decode_worker_urls();
-        for worker_url in decode_urls {
-            match get_worker_load(&self.client, &worker_url).await {
+        for (worker_url, base_url) in decode_pairs {
+            match base_loads.get(&base_url).copied().flatten() {
                 Some(load) => {
                     loads.insert(format!("decode_{}", worker_url), load);
                 }

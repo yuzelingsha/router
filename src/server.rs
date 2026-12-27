@@ -26,6 +26,8 @@ use axum::{
     routing::{delete, get, post},
     serve, Json, Router,
 };
+use dashmap::{mapref::entry::Entry, DashMap};
+use futures::stream::{FuturesUnordered, StreamExt};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::json;
@@ -35,8 +37,15 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{net::TcpListener, signal, spawn, sync::RwLock};
+use tokio::{
+    net::TcpListener,
+    signal, spawn,
+    sync::{Notify, RwLock},
+};
 use tracing::{error, info, warn, Level};
+
+const AUTH_VALIDATION_FANOUT_CONCURRENCY: usize = 32;
+const AUTH_VALIDATION_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct AppContext {
@@ -49,6 +58,7 @@ pub struct AppContext {
     pub response_storage: SharedResponseStorage,
     pub api_key_cache: Arc<RwLock<HashMap<String, bool>>>,
     pub api_key_validation_urls: Arc<Vec<String>>,
+    pub api_key_inflight: Arc<DashMap<String, Arc<Notify>>>,
 }
 
 impl AppContext {
@@ -83,6 +93,7 @@ impl AppContext {
             response_storage,
             api_key_cache: Arc::new(RwLock::new(HashMap::new())),
             api_key_validation_urls: Arc::new(api_key_validation_urls),
+            api_key_inflight: Arc::new(DashMap::new()),
         })
     }
 }
@@ -398,6 +409,25 @@ struct UrlQuery {
     url: String,
 }
 
+enum ApiKeyInflightRole {
+    Leader(Arc<Notify>),
+    Follower(Arc<Notify>),
+}
+
+struct ApiKeyInflightGuard<'a> {
+    inflight: &'a DashMap<String, Arc<Notify>>,
+    token: String,
+    notify: Arc<Notify>,
+}
+
+impl Drop for ApiKeyInflightGuard<'_> {
+    fn drop(&mut self) {
+        self.inflight
+            .remove_if(&self.token, |_, v| Arc::ptr_eq(v, &self.notify));
+        self.notify.notify_waiters();
+    }
+}
+
 async fn authorize_request(
     state: &Arc<AppState>,
     headers: &http::HeaderMap,
@@ -425,40 +455,120 @@ async fn authorize_request(
         return Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response());
     }
 
-    let mut validated = false;
-    for url in validation_urls {
-        match state
-            .context
-            .client
-            .get(url)
-            .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
-            .send()
-            .await
-        {
-            Ok(response) if response.status() == StatusCode::OK => {
-                validated = true;
-                break;
+    loop {
+        let role = match state.context.api_key_inflight.entry(token.to_string()) {
+            Entry::Occupied(entry) => ApiKeyInflightRole::Follower(Arc::clone(entry.get())),
+            Entry::Vacant(entry) => {
+                let notify = Arc::new(Notify::new());
+                entry.insert(Arc::clone(&notify));
+                ApiKeyInflightRole::Leader(notify)
             }
-            Ok(_) => {
-                continue;
+        };
+
+        match role {
+            ApiKeyInflightRole::Follower(notify) => {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                if let Some(valid) = state.context.api_key_cache.read().await.get(token).copied() {
+                    if valid {
+                        return Ok(());
+                    }
+                    return Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response());
+                }
+
+                let still_inflight = state
+                    .context
+                    .api_key_inflight
+                    .get(token)
+                    .map(|entry| Arc::ptr_eq(entry.value(), &notify))
+                    .unwrap_or(false);
+                if still_inflight {
+                    notified.await;
+                }
+
+                if let Some(valid) = state.context.api_key_cache.read().await.get(token).copied() {
+                    if valid {
+                        return Ok(());
+                    }
+                    return Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response());
+                }
             }
-            Err(err) => {
-                warn!("Failed to validate API key against {url}: {err}");
+            ApiKeyInflightRole::Leader(notify) => {
+                let guard = ApiKeyInflightGuard {
+                    inflight: state.context.api_key_inflight.as_ref(),
+                    token: token.to_string(),
+                    notify,
+                };
+
+                // Re-check cache in case a previous leader populated it before we acquired leadership
+                if let Some(valid) = state.context.api_key_cache.read().await.get(token).copied() {
+                    drop(guard);
+                    if valid {
+                        return Ok(());
+                    }
+                    return Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response());
+                }
+
+                let mut url_iter = validation_urls.iter();
+                let mut probes = FuturesUnordered::new();
+
+                let push_probe = |probes: &mut FuturesUnordered<_>, url: &String| {
+                    let client = state.context.client.clone();
+                    let url = url.clone();
+                    let auth_value = format!("Bearer {token}");
+                    probes.push(async move {
+                        match client
+                            .get(&url)
+                            .header(http::header::AUTHORIZATION, auth_value)
+                            .timeout(AUTH_VALIDATION_REQUEST_TIMEOUT)
+                            .send()
+                            .await
+                        {
+                            Ok(response) if response.status() == StatusCode::OK => true,
+                            Ok(_) => false,
+                            Err(err) => {
+                                warn!("Failed to validate API key against {url}: {err}");
+                                false
+                            }
+                        }
+                    });
+                };
+
+                for url in url_iter.by_ref().take(AUTH_VALIDATION_FANOUT_CONCURRENCY) {
+                    push_probe(&mut probes, url);
+                }
+
+                let mut validated = false;
+                while let Some(is_valid) = probes.next().await {
+                    if is_valid {
+                        validated = true;
+                        break;
+                    }
+                    if let Some(next_url) = url_iter.next() {
+                        push_probe(&mut probes, next_url);
+                    }
+                }
+                // Drop remaining in-flight probes immediately once validated
+                drop(probes);
+
+                state
+                    .context
+                    .api_key_cache
+                    .write()
+                    .await
+                    .insert(token.to_string(), validated);
+
+                drop(guard);
+
+                return if validated {
+                    Ok(())
+                } else {
+                    Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())
+                };
             }
         }
-    }
-
-    state
-        .context
-        .api_key_cache
-        .write()
-        .await
-        .insert(token.to_string(), validated);
-
-    if validated {
-        Ok(())
-    } else {
-        Err((StatusCode::UNAUTHORIZED, AUTH_FAILURE_MESSAGE).into_response())
     }
 }
 

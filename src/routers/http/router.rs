@@ -32,13 +32,16 @@ use axum::{
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tracing::{debug, error, info, warn};
+
+const CONTROL_PLANE_FANOUT_CONCURRENCY: usize = 32;
+const CONTROL_PLANE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn insert_router_stages(headers: &mut HeaderMap, stages: &serde_json::Value) {
     if let Ok(value) = HeaderValue::from_str(&stages.to_string()) {
@@ -1913,58 +1916,6 @@ impl Router {
         }
     }
 
-    async fn get_worker_load(&self, worker_url: &str) -> Option<isize> {
-        let worker_url = if self.intra_node_data_parallel_size > 1 {
-            // Need to extract the URL from "http://host:port@dp_rank"
-            let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
-                Ok(tup) => tup,
-                Err(e) => {
-                    error!("Failed to extract dp_rank: {}", e);
-                    return None;
-                }
-            };
-            worker_url_prefix
-        } else {
-            worker_url
-        };
-
-        match self
-            .client
-            .get(format!("{}/get_load", worker_url))
-            .send()
-            .await
-        {
-            Ok(res) if res.status().is_success() => match res.bytes().await {
-                Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    Ok(data) => data
-                        .get("load")
-                        .and_then(|v| v.as_i64())
-                        .map(|v| v as isize),
-                    Err(e) => {
-                        debug!("Failed to parse load response from {}: {}", worker_url, e);
-                        None
-                    }
-                },
-                Err(e) => {
-                    debug!("Failed to read load response from {}: {}", worker_url, e);
-                    None
-                }
-            },
-            Ok(res) => {
-                debug!(
-                    "Worker {} returned non-success status: {}",
-                    worker_url,
-                    res.status()
-                );
-                None
-            }
-            Err(e) => {
-                debug!("Failed to get load from {}: {}", worker_url, e);
-                None
-            }
-        }
-    }
-
     // Background task to monitor worker loads
     async fn monitor_worker_loads(
         worker_urls: Vec<String>,
@@ -1978,10 +1929,41 @@ impl Router {
         loop {
             interval.tick().await;
 
-            let mut loads = HashMap::new();
+            // Deduplicate worker URLs by stripped base URL via dp_utils::extract_dp_rank
+            let mut base_to_workers: HashMap<String, Vec<String>> = HashMap::new();
             for url in &worker_urls {
-                if let Some(load) = Self::get_worker_load_static(&client, url).await {
-                    loads.insert(url.clone(), load);
+                let base_url = if url.contains('@') {
+                    match dp_utils::extract_dp_rank(url) {
+                        Ok((prefix, _)) => prefix,
+                        Err(e) => {
+                            debug!("Failed to extract dp_rank: {}", e);
+                            continue;
+                        }
+                    }
+                } else {
+                    url.as_str()
+                };
+                base_to_workers
+                    .entry(base_url.to_string())
+                    .or_default()
+                    .push(url.clone());
+            }
+
+            let unique_base_urls: Vec<String> = base_to_workers.keys().cloned().collect();
+            let base_loads = Self::fetch_unique_worker_loads(
+                &client,
+                unique_base_urls,
+                CONTROL_PLANE_FANOUT_CONCURRENCY,
+                CONTROL_PLANE_REQUEST_TIMEOUT,
+            )
+            .await;
+
+            let mut loads = HashMap::new();
+            for (base_url, associated_urls) in base_to_workers {
+                if let Some(Some(load)) = base_loads.get(&base_url) {
+                    for worker_url in associated_urls {
+                        loads.insert(worker_url, *load);
+                    }
                 }
             }
 
@@ -1997,23 +1979,38 @@ impl Router {
         }
     }
 
-    // Static version of get_worker_load for use in monitoring task
-    async fn get_worker_load_static(client: &reqwest::Client, worker_url: &str) -> Option<isize> {
-        let worker_url = if worker_url.contains("@") {
-            // Need to extract the URL from "http://host:port@dp_rank"
-            let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
-                Ok(tup) => tup,
-                Err(e) => {
-                    debug!("Failed to extract dp_rank: {}", e);
-                    return None;
+    async fn fetch_unique_worker_loads(
+        client: &reqwest::Client,
+        unique_base_urls: Vec<String>,
+        concurrency: usize,
+        timeout: Duration,
+    ) -> HashMap<String, Option<isize>> {
+        let concurrency = concurrency.max(1);
+        futures::stream::iter(unique_base_urls)
+            .map(|base_url| {
+                let client = client.clone();
+                async move {
+                    let load =
+                        Self::fetch_worker_load_by_base_url(&client, &base_url, timeout).await;
+                    (base_url, load)
                 }
-            };
-            worker_url_prefix
-        } else {
-            worker_url
-        };
+            })
+            .buffer_unordered(concurrency)
+            .collect()
+            .await
+    }
 
-        match client.get(format!("{}/get_load", worker_url)).send().await {
+    async fn fetch_worker_load_by_base_url(
+        client: &reqwest::Client,
+        worker_url: &str,
+        timeout: Duration,
+    ) -> Option<isize> {
+        match client
+            .get(format!("{}/get_load", worker_url))
+            .timeout(timeout)
+            .send()
+            .await
+        {
             Ok(res) if res.status().is_success() => match res.bytes().await {
                 Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
                     Ok(data) => data
@@ -2317,10 +2314,11 @@ impl RouterTrait for Router {
         // Get all worker URLs
         let worker_urls = self.get_worker_urls();
 
-        // Send requests to all workers concurrently without headers
-        let mut tasks = Vec::new();
+        // Deduplicate base URLs before fanning out
+        let mut seen = HashSet::new();
+        let mut unique_base_urls = Vec::new();
         for worker_url in &worker_urls {
-            let worker_url = if self.intra_node_data_parallel_size > 1 {
+            let base_url = if self.intra_node_data_parallel_size > 1 {
                 // Need to extract the URL from "http://host:port@dp_rank"
                 let (worker_url_prefix, _dp_rank) = match dp_utils::extract_dp_rank(worker_url) {
                     Ok(tup) => tup,
@@ -2334,15 +2332,35 @@ impl RouterTrait for Router {
                     }
                 };
                 worker_url_prefix
+            } else if worker_url.contains('@') {
+                match dp_utils::extract_dp_rank(worker_url) {
+                    Ok((worker_url_prefix, _)) => worker_url_prefix,
+                    Err(_) => worker_url.as_str(),
+                }
             } else {
-                worker_url
+                worker_url.as_str()
             };
-            let request_builder = self.client.post(format!("{}/flush_cache", worker_url));
-            tasks.push(request_builder.send());
+            if seen.insert(base_url.to_string()) {
+                unique_base_urls.push(base_url.to_string());
+            }
         }
 
-        // Wait for all responses
-        let results = futures_util::future::join_all(tasks).await;
+        // Send requests to unique worker hosts concurrently with bounded parallelism and timeout
+        let client = self.client.clone();
+        let results: Vec<_> = futures::stream::iter(unique_base_urls)
+            .map(move |base_url| {
+                let client = client.clone();
+                async move {
+                    client
+                        .post(format!("{}/flush_cache", base_url))
+                        .timeout(CONTROL_PLANE_REQUEST_TIMEOUT)
+                        .send()
+                        .await
+                }
+            })
+            .buffer_unordered(CONTROL_PLANE_FANOUT_CONCURRENCY)
+            .collect()
+            .await;
 
         // Check if all succeeded
         let all_success = results.iter().all(|r| {
@@ -2364,16 +2382,60 @@ impl RouterTrait for Router {
 
     async fn get_worker_loads(&self) -> Response {
         let urls = self.get_worker_urls();
-        let mut loads = Vec::new();
 
-        // Get loads from all workers
+        // Deduplicate worker URLs by stripped base URL via dp_utils::extract_dp_rank
+        let mut seen = HashSet::new();
+        let mut unique_base_urls = Vec::new();
+        let mut resolved_bases: Vec<Option<String>> = Vec::with_capacity(urls.len());
+
         for url in &urls {
-            let load = self.get_worker_load(url).await.unwrap_or(-1);
-            loads.push(serde_json::json!({
-                "worker": url,
-                "load": load
-            }));
+            let base_url = if self.intra_node_data_parallel_size > 1 {
+                match dp_utils::extract_dp_rank(url) {
+                    Ok((prefix, _)) => Some(prefix.to_string()),
+                    Err(e) => {
+                        error!("Failed to extract dp_rank: {}", e);
+                        None
+                    }
+                }
+            } else if url.contains('@') {
+                match dp_utils::extract_dp_rank(url) {
+                    Ok((prefix, _)) => Some(prefix.to_string()),
+                    Err(_) => Some(url.clone()),
+                }
+            } else {
+                Some(url.clone())
+            };
+
+            if let Some(ref base) = base_url {
+                if seen.insert(base.clone()) {
+                    unique_base_urls.push(base.clone());
+                }
+            }
+            resolved_bases.push(base_url);
         }
+
+        let base_loads = Self::fetch_unique_worker_loads(
+            &self.client,
+            unique_base_urls,
+            CONTROL_PLANE_FANOUT_CONCURRENCY,
+            CONTROL_PLANE_REQUEST_TIMEOUT,
+        )
+        .await;
+
+        let loads: Vec<_> = urls
+            .iter()
+            .zip(resolved_bases.iter())
+            .map(|(url, base_url)| {
+                let load = base_url
+                    .as_ref()
+                    .and_then(|base| base_loads.get(base).copied().flatten())
+                    .unwrap_or(-1);
+                serde_json::json!({
+                    "worker": url,
+                    "load": load
+                })
+            })
+            .collect();
 
         Json(serde_json::json!({
             "workers": loads
@@ -3332,5 +3394,92 @@ mod tests {
         assert!(registry.revision() > revision_before_recovery);
 
         health_checker.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn test_monitor_worker_loads_dp_dedup_and_concurrent_fanout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut base_urls = Vec::new();
+        let mut counters = Vec::new();
+        let mut handles = Vec::new();
+
+        // 4 mock hosts x 4 DP ranks = 16 workers, each host has 50ms simulated latency
+        for host_idx in 0..4usize {
+            let counter = Arc::new(AtomicUsize::new(0));
+            let counter_clone = Arc::clone(&counter);
+            let load_val = (host_idx as i64 + 1) * 10;
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let app = axum::Router::new().route(
+                "/get_load",
+                axum::routing::get(move || {
+                    let counter = Arc::clone(&counter_clone);
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        axum::Json(serde_json::json!({ "load": load_val }))
+                    }
+                }),
+            );
+            let handle = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            base_urls.push(format!("http://{}", addr));
+            counters.push(counter);
+            handles.push(handle);
+        }
+
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let mut dp_worker_urls = Vec::new();
+        for base in &base_urls {
+            for rank in 0..4 {
+                dp_worker_urls.push(format!("{}@{}", base, rank));
+            }
+        }
+        assert_eq!(dp_worker_urls.len(), 16);
+
+        let (tx, mut rx) = tokio::sync::watch::channel(HashMap::new());
+        let policy: Arc<dyn LoadBalancingPolicy> =
+            Arc::new(crate::policies::PowerOfTwoPolicy::new());
+        let client = reqwest::Client::new();
+
+        let start = Instant::now();
+        let monitor_handle = tokio::spawn(Router::monitor_worker_loads(
+            dp_worker_urls.clone(),
+            tx,
+            60,
+            policy,
+            client,
+        ));
+
+        rx.changed().await.unwrap();
+        let elapsed = start.elapsed();
+        monitor_handle.abort();
+
+        let loads = rx.borrow().clone();
+        assert_eq!(loads.len(), 16);
+        for (host_idx, base) in base_urls.iter().enumerate() {
+            let expected_load = ((host_idx + 1) * 10) as isize;
+            for rank in 0..4 {
+                let key = format!("{}@{}", base, rank);
+                assert_eq!(loads.get(&key), Some(&expected_load));
+            }
+        }
+
+        // Verify 4x drop in HTTP requests: 4 unique hosts queried once each instead of 16
+        let total_requests: usize = counters.iter().map(|c| c.load(Ordering::SeqCst)).sum();
+        assert_eq!(total_requests, 4);
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "monitor_worker_loads cycle took {:?}, expected bounded concurrent fan-out",
+            elapsed
+        );
+
+        for handle in handles {
+            handle.abort();
+        }
     }
 }
