@@ -161,6 +161,8 @@ pub struct Router {
     _program_observation_handle: Option<Arc<tokio::task::JoinHandle<()>>>,
     program_targets_cache: Mutex<HashMap<String, ProgramTargetCacheEntry>>,
     program_token_estimator: Arc<MomentumTokenEstimator>,
+    worker_url_policy: crate::security::WorkerUrlPolicy,
+    verified_worker_urls: parking_lot::RwLock<std::collections::HashSet<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +347,10 @@ impl Router {
             }))
         });
 
+        let worker_url_policy = ctx.router_config.worker_url_policy()?;
+        let verified_worker_urls: std::collections::HashSet<String> =
+            worker_urls.iter().cloned().collect();
+
         Ok(Router {
             worker_registry: ctx.worker_registry.clone(),
             policy_registry: ctx.policy_registry.clone(),
@@ -367,6 +373,8 @@ impl Router {
             _program_observation_handle: program_observation_handle,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            worker_url_policy,
+            verified_worker_urls: parking_lot::RwLock::new(verified_worker_urls),
         })
     }
 
@@ -725,6 +733,7 @@ impl Router {
         let start_time = std::time::Instant::now();
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
 
@@ -1689,16 +1698,32 @@ impl Router {
         }
     }
 
+    fn is_verified_worker_url(&self, worker_url: &str) -> bool {
+        let verified = self.verified_worker_urls.read();
+        if verified.contains(worker_url) {
+            return true;
+        }
+        // Also check base URL without @dp_rank suffix
+        let (base_url, _) = dp_utils::parse_worker_url(worker_url);
+        verified.contains(&base_url)
+    }
+
     pub async fn add_worker(&self, worker_url: &str) -> Result<String, String> {
         let mut urls = self.get_worker_urls();
         urls.push(worker_url.to_string());
         crate::backend::classify_worker_urls(&urls)?;
 
+        // Validate worker URL against host/CIDR allowlist and blocked IP ranges
+        // before performing any outbound HTTP or gRPC probe.
+        self.worker_url_policy
+            .validate_worker_url(worker_url)
+            .await?;
+
         let start_time = std::time::Instant::now();
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(self.worker_startup_timeout_secs))
-            .build()
-            .map_err(|e| format!("Failed to create HTTP client: {}", e))?;
+        let client = crate::security::build_worker_probe_client(
+            Duration::from_secs(self.worker_startup_timeout_secs),
+            self.worker_url_policy.clone(),
+        )?;
 
         loop {
             if start_time.elapsed() > Duration::from_secs(self.worker_startup_timeout_secs) {
@@ -1756,6 +1781,7 @@ impl Router {
 
                             let worker_arc: Arc<dyn Worker> = Arc::new(new_worker);
                             self.worker_registry.register(worker_arc.clone());
+                            self.verified_worker_urls.write().insert(dp_url.clone());
 
                             // Notify PolicyRegistry about the new worker
                             let model_id = worker_arc.model_id();
@@ -1792,6 +1818,9 @@ impl Router {
 
                         let worker_arc = Arc::new(new_worker);
                         self.worker_registry.register(worker_arc.clone());
+                        self.verified_worker_urls
+                            .write()
+                            .insert(worker_url.to_string());
 
                         // Notify PolicyRegistry about the new worker
                         let model_id = worker_arc.model_id();
@@ -2514,7 +2543,33 @@ impl RouterTrait for Router {
             request_builder = request_builder.json(&body);
         }
 
-        // Add authorization if configured
+        // Verify worker URL before forwarding credentials or proxying
+        if !self.is_verified_worker_url(worker.url()) {
+            if let Err(reason) = self
+                .worker_url_policy
+                .validate_worker_url(worker.url())
+                .await
+            {
+                if let Some(completion) = &program_completion {
+                    completion.finish(false);
+                }
+                warn!(
+                    "Refusing transparent proxy request to unverified worker {}: {}",
+                    worker.url(),
+                    reason
+                );
+                return (
+                    StatusCode::FORBIDDEN,
+                    "Selected worker is not verified by worker URL policy".to_string(),
+                )
+                    .into_response();
+            }
+            self.verified_worker_urls
+                .write()
+                .insert(worker.url().to_string());
+        }
+
+        // Add authorization only for verified workers
         if let Some(ref key) = self.api_key {
             request_builder = request_builder.header("Authorization", format!("Bearer {}", key));
         }
@@ -2685,6 +2740,15 @@ mod tests {
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            worker_url_policy: crate::security::WorkerUrlPolicy::default(),
+            verified_worker_urls: parking_lot::RwLock::new(
+                [
+                    "http://worker1:8080".to_string(),
+                    "http://worker2:8080".to_string(),
+                ]
+                .into_iter()
+                .collect(),
+            ),
         }
     }
 
@@ -2716,6 +2780,10 @@ mod tests {
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            worker_url_policy: crate::security::WorkerUrlPolicy::default(),
+            verified_worker_urls: parking_lot::RwLock::new(
+                ["grpc://127.0.0.1:15002".to_string()].into_iter().collect(),
+            ),
         }
     }
 
@@ -2980,6 +3048,16 @@ mod tests {
             _program_observation_handle: None,
             program_targets_cache: Mutex::new(HashMap::new()),
             program_token_estimator: Arc::new(MomentumTokenEstimator::default()),
+            worker_url_policy: crate::security::WorkerUrlPolicy::default(),
+            verified_worker_urls: parking_lot::RwLock::new(
+                [
+                    "http://worker1:8080".to_string(),
+                    "http://worker2:8080".to_string(),
+                    "http://worker3:8080".to_string(),
+                ]
+                .into_iter()
+                .collect(),
+            ),
         }
     }
 

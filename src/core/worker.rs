@@ -11,6 +11,7 @@ use std::sync::{Arc, LazyLock};
 static WORKER_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30)) // Default timeout, overridden per request
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("Failed to create worker HTTP client")
 });

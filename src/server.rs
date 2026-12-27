@@ -49,6 +49,7 @@ pub struct AppContext {
     pub response_storage: SharedResponseStorage,
     pub api_key_cache: Arc<RwLock<HashMap<String, bool>>>,
     pub api_key_validation_urls: Arc<Vec<String>>,
+    pub admin_api_key: Option<String>,
 }
 
 impl AppContext {
@@ -73,6 +74,13 @@ impl AppContext {
             HistoryBackend::None => Arc::new(NoOpResponseStorage::new()),
         };
 
+        let admin_api_key = router_config
+            .admin_api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(ToOwned::to_owned);
+
         Ok(Self {
             client,
             router_config,
@@ -83,6 +91,7 @@ impl AppContext {
             response_storage,
             api_key_cache: Arc::new(RwLock::new(HashMap::new())),
             api_key_validation_urls: Arc::new(api_key_validation_urls),
+            admin_api_key,
         })
     }
 }
@@ -462,12 +471,51 @@ async fn authorize_request(
     }
 }
 
+/// Authorize administrative and worker-management requests using a dedicated
+/// admin bearer token.
+///
+/// Fails closed with `403 Forbidden` when no `admin_api_key` is configured,
+/// and never accepts standard inference API keys validated via
+/// `api_key_validation_urls`.
+#[allow(clippy::result_large_err)]
+pub(crate) fn authorize_admin_request(
+    state: &Arc<AppState>,
+    headers: &http::HeaderMap,
+) -> Result<(), Response> {
+    let Some(expected_token) = state.context.admin_api_key.as_deref() else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Admin endpoints are disabled unless an admin API key is configured",
+        )
+            .into_response());
+    };
+
+    let auth_header = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+
+    let token = auth_header
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            (StatusCode::UNAUTHORIZED, "Admin authorization required").into_response()
+        })?;
+
+    if crate::security::constant_time_token_eq(token.as_bytes(), expected_token.as_bytes()) {
+        Ok(())
+    } else {
+        Err((StatusCode::UNAUTHORIZED, "Invalid admin credentials").into_response())
+    }
+}
+
 async fn add_worker(
     State(state): State<Arc<AppState>>,
     Query(UrlQuery { url }): Query<UrlQuery>,
     headers: http::HeaderMap,
 ) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
 
@@ -478,7 +526,7 @@ async fn add_worker(
 }
 
 async fn list_workers(State(state): State<Arc<AppState>>, headers: http::HeaderMap) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
 
@@ -491,7 +539,7 @@ async fn remove_worker(
     Query(UrlQuery { url }): Query<UrlQuery>,
     headers: http::HeaderMap,
 ) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
 
@@ -504,7 +552,7 @@ async fn remove_worker(
 }
 
 async fn flush_cache(State(state): State<Arc<AppState>>, headers: http::HeaderMap) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
 
@@ -512,7 +560,7 @@ async fn flush_cache(State(state): State<Arc<AppState>>, headers: http::HeaderMa
 }
 
 async fn get_loads(State(state): State<Arc<AppState>>, headers: http::HeaderMap) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
 
@@ -523,7 +571,7 @@ async fn scheduling_diagnostics(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
 ) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
     match state.router.scheduling_diagnostics() {
@@ -547,7 +595,7 @@ async fn create_worker(
     headers: http::HeaderMap,
     Json(config): Json<WorkerConfigRequest>,
 ) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
 
@@ -584,7 +632,7 @@ async fn list_workers_rest(
     State(state): State<Arc<AppState>>,
     headers: http::HeaderMap,
 ) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
 
@@ -635,7 +683,7 @@ async fn get_worker(
     Path(url): Path<String>,
     headers: http::HeaderMap,
 ) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
 
@@ -674,7 +722,7 @@ async fn delete_worker(
     Path(url): Path<String>,
     headers: http::HeaderMap,
 ) -> Response {
-    if let Err(response) = authorize_request(&state, &headers).await {
+    if let Err(response) = authorize_admin_request(&state, &headers) {
         return response;
     }
 
@@ -913,6 +961,10 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     );
 
     println!("DEBUG: Creating HTTP client");
+    let proxy_dns_policy = config
+        .router_config
+        .proxy_dns_policy()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let client = Client::builder()
         .pool_idle_timeout(Some(Duration::from_secs(50)))
         .pool_max_idle_per_host(500)
@@ -920,6 +972,10 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
         .connect_timeout(Duration::from_secs(10))
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(30)))
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(Arc::new(crate::security::ValidatingDnsResolver::new(
+            proxy_dns_policy,
+        )))
         .build()
         .expect("Failed to create HTTP client");
     println!("DEBUG: HTTP client created");
@@ -1078,8 +1134,8 @@ pub async fn startup(config: ServerConfig) -> Result<(), Box<dyn std::error::Err
     });
 
     // Build the application
-    // Enable transparent proxy for all routing modes
-    let enable_transparent_proxy = true;
+    // Transparent proxy fallback is opt-in via --enable-transparent-proxy
+    let enable_transparent_proxy = config.router_config.enable_transparent_proxy;
 
     let wasm_runtime = if let Some(path) = config
         .wasm_middleware

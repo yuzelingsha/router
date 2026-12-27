@@ -55,8 +55,11 @@ pub struct RouterManager {
     /// Default router for requests without specific routing
     default_router: Arc<std::sync::RwLock<Option<RouterId>>>,
 
-    /// HTTP client for querying worker info
+    /// HTTP client for querying worker info (redirects disabled + DNS validation)
     client: reqwest::Client,
+
+    /// Worker URL allowlist & IP validation policy
+    worker_url_policy: crate::security::WorkerUrlPolicy,
 
     /// Configuration
     #[allow(dead_code)] // May be used in future enhancements
@@ -71,12 +74,19 @@ impl RouterManager {
         worker_registry: Arc<WorkerRegistry>,
         policy_registry: Arc<crate::policies::PolicyRegistry>,
     ) -> Self {
+        let worker_url_policy = config.worker_url_policy().unwrap_or_default();
+        let probe_client = crate::security::build_worker_probe_client(
+            std::time::Duration::from_secs(config.health_check.timeout_secs.max(5)),
+            worker_url_policy.clone(),
+        )
+        .unwrap_or(client);
         Self {
             worker_registry,
             policy_registry,
             routers: Arc::new(DashMap::new()),
             default_router: Arc::new(std::sync::RwLock::new(None)),
-            client,
+            client: probe_client,
+            worker_url_policy,
             config,
         }
     }
@@ -154,6 +164,19 @@ impl RouterManager {
         &self,
         config: WorkerConfigRequest,
     ) -> Result<WorkerApiResponse, WorkerErrorResponse> {
+        // Validate worker URL against host/CIDR allowlist and blocked IP ranges
+        // before making any outbound HTTP/gRPC request or modifying the registry.
+        if let Err(reason) = self
+            .worker_url_policy
+            .validate_worker_url(&config.url)
+            .await
+        {
+            return Err(WorkerErrorResponse {
+                error: reason,
+                code: "INVALID_WORKER_URL".to_string(),
+            });
+        }
+
         // Build labels from configuration
         let mut labels = config.labels.clone();
 

@@ -75,7 +75,7 @@ pub fn create_test_app_with_wasm(
         router_config.max_payload_size,
         request_id_headers,
         router_config.cors_allowed_origins.clone(),
-        true, // enable_transparent_proxy
+        router_config.enable_transparent_proxy,
         enable_request_tracing,
         wasm_runtime,
     )

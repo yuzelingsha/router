@@ -208,6 +208,27 @@ struct CliArgs {
     #[arg(long, num_args = 0..)]
     api_key_validation_urls: Vec<String>,
 
+    /// Dedicated admin bearer token for admin and worker management endpoints.
+    /// Falls back to ADMIN_API_KEY env var. When unset, admin endpoints fail closed (403).
+    #[arg(long)]
+    admin_api_key: Option<String>,
+
+    /// Allowed worker hostnames, wildcard suffixes (*.example.com), IPs, or CIDRs for dynamic registration
+    #[arg(long, num_args = 0..)]
+    allowed_worker_hosts: Vec<String>,
+
+    /// Explicitly allow private IP ranges (RFC1918, CGNAT, ULA) for dynamic worker registration
+    #[arg(long, default_value_t = false)]
+    allow_private_worker_ips: bool,
+
+    /// Explicitly allow loopback IP ranges (127.0.0.0/8, ::1) for dynamic worker registration
+    #[arg(long, default_value_t = false)]
+    allow_loopback_worker_ips: bool,
+
+    /// Enable transparent proxy fallback handler for unmatched routes (opt-in)
+    #[arg(long, default_value_t = false)]
+    enable_transparent_proxy: bool,
+
     /// Backend to route requests to (vllm, trtllm, openai, anthropic)
     #[arg(long, value_enum, default_value_t = Backend::Vllm, alias = "runtime")]
     backend: Backend,
@@ -532,6 +553,13 @@ impl CliArgs {
             Vec::new()
         };
 
+        let admin_api_key = self
+            .admin_api_key
+            .clone()
+            .or_else(|| std::env::var("ADMIN_API_KEY").ok())
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty());
+
         let program_scheduling = ProgramSchedulingConfig::resolve(
             self.enable_program_scheduling,
             self.program_scheduling_config_json.as_deref(),
@@ -551,6 +579,11 @@ impl CliArgs {
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
             api_key_validation_urls,
+            admin_api_key,
+            allowed_worker_hosts: self.allowed_worker_hosts.clone(),
+            allow_private_worker_ips: self.allow_private_worker_ips,
+            allow_loopback_worker_ips: self.allow_loopback_worker_ips,
+            enable_transparent_proxy: self.enable_transparent_proxy,
             discovery,
             metrics,
             log_dir: self.log_dir.clone(),
@@ -670,7 +703,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("DEBUG: Prefill URLs parsed: {:?}", prefill_urls);
     // Parse CLI arguments with clap using filtered args
     println!("DEBUG: Parsing CLI arguments with clap");
-    println!("DEBUG: Filtered args: {:?}", filtered_args);
     let cli_args = CliArgs::parse_from(filtered_args);
     println!("DEBUG: CLI args parsed successfully");
     println!(

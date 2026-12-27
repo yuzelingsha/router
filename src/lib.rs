@@ -14,6 +14,7 @@ pub mod policies;
 pub mod program_scheduling;
 pub mod protocols;
 pub mod routers;
+pub mod security;
 pub mod server;
 pub mod service_discovery;
 mod token_estimator;
@@ -198,6 +199,11 @@ impl Router {
             intra_node_data_parallel_size: self.intra_node_data_parallel_size,
             api_key: self.api_key.clone(),
             api_key_validation_urls: self.api_key_validation_urls.clone(),
+            admin_api_key: None,
+            allowed_worker_hosts: vec![],
+            allow_private_worker_ips: false,
+            allow_loopback_worker_ips: false,
+            enable_transparent_proxy: false,
             discovery,
             metrics,
             log_dir: self.log_dir.clone(),

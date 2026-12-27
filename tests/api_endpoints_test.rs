@@ -42,6 +42,11 @@ impl TestContext {
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
+            admin_api_key: Some("test-admin-key".to_string()),
+            allowed_worker_hosts: vec![],
+            allow_private_worker_ips: false,
+            allow_loopback_worker_ips: true,
+            enable_transparent_proxy: false,
             metrics: None,
             log_dir: None,
             log_level: None,
@@ -884,6 +889,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("POST")
             .uri(format!("/add_worker?url={}", url))
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
 
@@ -894,6 +900,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("GET")
             .uri("/list_workers")
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
 
@@ -928,6 +935,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("GET")
             .uri("/list_workers")
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -942,6 +950,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("POST")
             .uri(format!("/remove_worker?url={}", worker_url))
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
 
@@ -952,6 +961,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("GET")
             .uri("/list_workers")
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -974,6 +984,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("POST")
             .uri("/add_worker?url=not-a-valid-url")
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
 
@@ -984,6 +995,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("POST")
             .uri("/add_worker")
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
 
@@ -994,6 +1006,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("POST")
             .uri("/add_worker?url=")
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
 
@@ -1022,6 +1035,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("POST")
             .uri(format!("/add_worker?url={}", url))
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
         let resp = app.clone().oneshot(req).await.unwrap();
@@ -1033,6 +1047,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("POST")
             .uri(format!("/add_worker?url={}", url))
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -1062,6 +1077,7 @@ mod worker_management_tests {
         let req = Request::builder()
             .method("POST")
             .uri(format!("/add_worker?url={}", url))
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
@@ -1585,6 +1601,11 @@ mod error_tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
+            admin_api_key: None,
+            allowed_worker_hosts: vec![],
+            allow_private_worker_ips: false,
+            allow_loopback_worker_ips: false,
+            enable_transparent_proxy: false,
             discovery: None,
             metrics: None,
             log_dir: None,
@@ -1753,6 +1774,7 @@ mod cache_tests {
         let req = Request::builder()
             .method("POST")
             .uri("/flush_cache")
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
 
@@ -1799,6 +1821,7 @@ mod cache_tests {
         let req = Request::builder()
             .method("GET")
             .uri("/get_loads")
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
 
@@ -1827,6 +1850,7 @@ mod cache_tests {
         let req = Request::builder()
             .method("POST")
             .uri("/flush_cache")
+            .header("authorization", "Bearer test-admin-key")
             .body(Body::empty())
             .unwrap();
 
@@ -1951,6 +1975,11 @@ mod pd_mode_tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
+            admin_api_key: None,
+            allowed_worker_hosts: vec![],
+            allow_private_worker_ips: false,
+            allow_loopback_worker_ips: false,
+            enable_transparent_proxy: false,
             log_level: None,
             request_id_headers: None,
             max_concurrent_requests: 64,
@@ -2116,6 +2145,11 @@ mod request_id_tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
+            admin_api_key: None,
+            allowed_worker_hosts: vec![],
+            allow_private_worker_ips: false,
+            allow_loopback_worker_ips: false,
+            enable_transparent_proxy: false,
             log_dir: None,
             log_level: None,
             request_id_headers: Some(vec!["custom-id".to_string(), "trace-id".to_string()]),

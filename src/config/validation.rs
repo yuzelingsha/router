@@ -33,6 +33,7 @@ impl ConfigValidator {
         }
 
         Self::validate_compatibility(config)?;
+        Self::validate_worker_allowlist(&config.allowed_worker_hosts)?;
 
         // Validate effective retry/CB configs (respect disable flags)
         let retry_cfg = config.effective_retry_config();
@@ -636,6 +637,20 @@ impl ConfigValidator {
     fn reject_mixed_worker_urls(urls: &[String]) -> ConfigResult<()> {
         crate::backend::classify_worker_urls(urls)
             .map_err(|reason| ConfigError::ValidationFailed { reason })?;
+        Ok(())
+    }
+
+    /// Validate configured worker host/CIDR allowlist entries
+    fn validate_worker_allowlist(entries: &[String]) -> ConfigResult<()> {
+        for entry in entries {
+            if let Err(reason) = crate::security::HostAllowlistEntry::parse(entry) {
+                return Err(ConfigError::InvalidValue {
+                    field: "allowed_worker_hosts".to_string(),
+                    value: entry.clone(),
+                    reason,
+                });
+            }
+        }
         Ok(())
     }
 

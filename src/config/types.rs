@@ -38,6 +38,22 @@ pub struct RouterConfig {
     /// API key validation URLs (if set, incoming requests must validate against them)
     #[serde(default)]
     pub api_key_validation_urls: Vec<String>,
+    /// Dedicated admin bearer token for admin and worker management endpoints.
+    /// When `None`, admin/worker management endpoints fail closed (`403 Forbidden`).
+    #[serde(default, skip_serializing)]
+    pub admin_api_key: Option<String>,
+    /// Allowed worker hosts, wildcard suffixes, IPs, or CIDRs for dynamic worker registration.
+    #[serde(default)]
+    pub allowed_worker_hosts: Vec<String>,
+    /// Explicitly allow private IP ranges (RFC1918, CGNAT, ULA) for dynamic worker registration.
+    #[serde(default)]
+    pub allow_private_worker_ips: bool,
+    /// Explicitly allow loopback IP ranges (`127.0.0.0/8`, `::1`) for dynamic worker registration.
+    #[serde(default)]
+    pub allow_loopback_worker_ips: bool,
+    /// Opt-in transparent proxy fallback handler for unmatched routes (default: false).
+    #[serde(default)]
+    pub enable_transparent_proxy: bool,
     /// Service discovery configuration (optional)
     pub discovery: Option<DiscoveryConfig>,
     /// Metrics configuration (optional)
@@ -887,6 +903,11 @@ impl Default for RouterConfig {
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
+            admin_api_key: None,
+            allowed_worker_hosts: vec![],
+            allow_private_worker_ips: false,
+            allow_loopback_worker_ips: false,
+            enable_transparent_proxy: false,
             discovery: None,
             metrics: None,
             log_dir: None,
@@ -926,6 +947,44 @@ impl RouterConfig {
     /// Validate the configuration
     pub fn validate(&self) -> ConfigResult<()> {
         ConfigValidator::validate(self)
+    }
+
+    /// Return all statically configured worker URLs from the routing mode.
+    pub fn static_worker_urls(&self) -> Vec<String> {
+        match &self.mode {
+            RoutingMode::Regular { worker_urls } | RoutingMode::OpenAI { worker_urls } => {
+                worker_urls.clone()
+            }
+            RoutingMode::VllmPrefillDecode {
+                prefill_urls,
+                decode_urls,
+                ..
+            } => prefill_urls
+                .iter()
+                .map(|(url, _)| url.clone())
+                .chain(decode_urls.iter().cloned())
+                .collect(),
+        }
+    }
+
+    /// Build the dynamic worker URL validation policy from this configuration.
+    pub fn worker_url_policy(&self) -> Result<crate::security::WorkerUrlPolicy, String> {
+        crate::security::WorkerUrlPolicy::from_config(
+            &self.allowed_worker_hosts,
+            self.allow_private_worker_ips,
+            self.allow_loopback_worker_ips,
+        )
+    }
+
+    /// Build the DNS validation policy for the shared outbound proxy HTTP client.
+    ///
+    /// Preserves compatibility with operator-configured static startup worker URLs
+    /// and API key validation URLs while blocking DNS rebinding to link-local or
+    /// unspecified ranges and enforcing the dynamic worker URL policy on all other hosts.
+    pub fn proxy_dns_policy(&self) -> Result<crate::security::WorkerUrlPolicy, String> {
+        let mut trusted = self.static_worker_urls();
+        trusted.extend(self.api_key_validation_urls.iter().cloned());
+        Ok(self.worker_url_policy()?.with_trusted_static_urls(&trusted))
     }
 
     /// Get the routing mode type as a string
@@ -1597,6 +1656,11 @@ mod tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
+            admin_api_key: None,
+            allowed_worker_hosts: vec![],
+            allow_private_worker_ips: false,
+            allow_loopback_worker_ips: false,
+            enable_transparent_proxy: false,
             discovery: Some(DiscoveryConfig {
                 enabled: true,
                 namespace: Some("vllm".to_string()),
@@ -1664,6 +1728,11 @@ mod tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
+            admin_api_key: None,
+            allowed_worker_hosts: vec![],
+            allow_private_worker_ips: false,
+            allow_loopback_worker_ips: false,
+            enable_transparent_proxy: false,
             discovery: Some(DiscoveryConfig {
                 enabled: true,
                 namespace: None,
@@ -1722,6 +1791,11 @@ mod tests {
             intra_node_data_parallel_size: 1,
             api_key: None,
             api_key_validation_urls: vec![],
+            admin_api_key: None,
+            allowed_worker_hosts: vec![],
+            allow_private_worker_ips: false,
+            allow_loopback_worker_ips: false,
+            enable_transparent_proxy: false,
             discovery: Some(DiscoveryConfig {
                 enabled: true,
                 namespace: Some("production".to_string()),
