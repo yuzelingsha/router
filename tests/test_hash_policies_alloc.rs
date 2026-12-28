@@ -117,7 +117,7 @@ fn test_policies_steady_state_zero_per_worker_or_hash_allocations() {
 
     // RendezvousHashPolicy: 8 vs 128 workers
     let rv = RendezvousHashPolicy::new();
-    // Warm up any one-time metric/logging statics
+    // Warm up any one-time metric/logging static state
     let _ = rv.select_worker_with_headers(&workers_8, None, Some(&headers));
     let _ = rv.select_worker_with_headers(&workers_128, None, Some(&headers));
 
